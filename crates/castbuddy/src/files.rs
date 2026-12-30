@@ -1,7 +1,7 @@
 //! Files that hold secrets (stream keys, share links, password hashes):
 //! replaced in one step and readable by this user only.
 
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// Replace `path` with `contents`. The new version is written next to the old
@@ -16,8 +16,10 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, private_mode(&target));
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        inherit_access(&file, &target)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&tmp, &target)
@@ -25,13 +27,34 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         // A file mounted on its own (`-v ./castbuddy.toml:/data/castbuddy.toml`)
-        // cannot be renamed over; writing into it is the only way.
+        // cannot be renamed over, and on a full disk there is no room for a
+        // second one. Writing into it is the only way then.
         return match target.is_file() {
-            true => std::fs::write(&target, contents).map_err(|_| e),
+            true => overwrite(&target, contents.as_bytes()),
             false => Err(e),
         };
     }
     Ok(())
+}
+
+/// Write into the file itself. If the disk is full half way through, the old
+/// contents come back - there is room for them, they were there before.
+fn overwrite(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    let mut put = |contents: &[u8]| {
+        file.rewind()?;
+        file.write_all(contents)?;
+        file.set_len(contents.len() as u64)?;
+        file.sync_all()
+    };
+    put(contents).inspect_err(|_| {
+        let _ = put(&old);
+    })
 }
 
 /// Name `write_private` uses while writing `path`.
@@ -41,16 +64,22 @@ pub fn tmp_name(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Permissions for a secret file: the ones it has, unless they let everybody
-/// on the machine in.
+/// Hand a new secret file to the owner and group of the one it replaces, and
+/// let the same people in - unless that was everybody on the machine. Where
+/// the system does not allow it, the file stays readable by this user only.
 #[cfg(unix)]
-fn private_mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o777)
-        .ok()
-        .filter(|mode| mode & 0o007 == 0)
-        .unwrap_or(0o600)
+fn inherit_access(new: &std::fs::File, old: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+    let Ok(was) = std::fs::metadata(old) else {
+        return Ok(()); // there is none yet
+    };
+    let _ = fchown(new, None, Some(was.gid()));
+    let _ = fchown(new, Some(was.uid()), None);
+    let mode = was.mode() & 0o777;
+    if mode & 0o007 == 0 && new.metadata()?.gid() == was.gid() {
+        new.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 /// Close an existing secret file to other users. True = it was open before.
@@ -104,6 +133,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_file_that_cannot_be_replaced_is_written_into() {
+        let dir = scratch("in-place");
+        let file = dir.join("castbuddy.toml");
+        std::fs::write(&file, "old").unwrap();
+        // In the way of the new version.
+        std::fs::create_dir(tmp_name(&file)).unwrap();
+        for contents in ["a longer text", "short"] {
+            write_private(&file, contents).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_disk_does_not_cost_the_old_version() {
+        const FILE: &str = "CASTBUDDY_TEST_FULL_DISK";
+        if let Some(file) = std::env::var_os(FILE) {
+            // The part below started this one.
+            assert!(write_private(file.as_ref(), &"new ".repeat(1000)).is_err());
+            write_private(file.as_ref(), "a small change").unwrap();
+            assert!(write_private(file.as_ref(), &"new ".repeat(1000)).is_err());
+            return;
+        }
+        let dir = scratch("full");
+        let file = dir.join("castbuddy.toml");
+        std::fs::write(&file, "old").unwrap();
+        // Files that cannot grow beyond a few hundred bytes are as good as a
+        // full disk: part of the new version gets written, then it fails.
+        let child = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "files::tests::a_full_disk_does_not_cost_the_old_version",
+            ])
+            .env(FILE, &file)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a small change");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn secrets_are_never_world_readable() {
@@ -126,6 +205,13 @@ mod tests {
         set(0o640);
         write_private(&file, "saved again").unwrap();
         assert_eq!(mode(&file), 0o640);
+        // ... and it stays that group, also if root is the one who saves.
+        use std::os::unix::fs::{chown, MetadataExt};
+        if chown(&file, Some(4321), Some(1234)).is_ok() {
+            write_private(&file, "saved by root").unwrap();
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_eq!((meta.uid(), meta.gid(), mode(&file)), (4321, 1234, 0o640));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
