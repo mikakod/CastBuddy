@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::config::Destination;
@@ -16,6 +17,13 @@ const BASE_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A run at least this long is considered stable -> reset backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// With a wrong key, some destinations take the connection and hang up a moment
+/// later. Only what lasts longer counts as running.
+const SETTLED_AFTER: Duration = Duration::from_secs(5);
+/// A destination that takes nothing for this long is gone. By itself, ffmpeg
+/// can wait for many minutes. (The source is not the reason: MediaMTX ends a
+/// stream after 10 seconds without data.)
+const SILENCE_LIMIT: Duration = Duration::from_secs(20);
 /// How often children are checked on, besides every change of what is live.
 const TICK: Duration = Duration::from_secs(2);
 
@@ -25,6 +33,8 @@ pub enum Status {
     Stopped,
     /// Switched on, but nothing is live to relay.
     Waiting,
+    /// Started, but the destination has not taken the stream yet.
+    Connecting,
     Running,
     /// Failed; the next try is due soon.
     Backoff,
@@ -35,6 +45,7 @@ impl Status {
         match self {
             Status::Stopped => "stopped",
             Status::Waiting => "waiting",
+            Status::Connecting => "connecting",
             Status::Running => "running",
             Status::Backoff => "backoff",
         }
@@ -70,8 +81,15 @@ struct Relay {
     source: String,
     target: String,
     started: Instant,
+    sent: Arc<Mutex<Sent>>,
     /// The last thing ffmpeg said: the reason, if it fails.
     said: Arc<Mutex<Option<String>>>,
+}
+
+/// How much went out so far, and when that number last grew.
+struct Sent {
+    bytes: u64,
+    at: Instant,
 }
 
 pub struct DestState {
@@ -217,6 +235,20 @@ pub async fn check_relays(state: &SharedState) {
         let target = dest.target_url();
         if let Some(relay) = &st.relay {
             if relay.source == source && relay.target == target {
+                let (started, silent) = {
+                    let sent = relay.sent.lock().unwrap_or_else(|e| e.into_inner());
+                    (sent.bytes > 0, sent.at.elapsed())
+                };
+                if silent > SILENCE_LIMIT {
+                    st.kill();
+                    st.failed(&dest.name, "the destination does not respond".into());
+                } else if st.status == Status::Connecting
+                    && started
+                    && relay.started.elapsed() >= SETTLED_AFTER
+                {
+                    st.status = Status::Running;
+                    st.last_error = None;
+                }
                 continue;
             }
             let what = if relay.target == target {
@@ -250,6 +282,7 @@ fn spawn(
 ) {
     let mut cmd = Command::new(crate::platform::program(ffmpeg));
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "warning"])
+        .args(["-progress", "pipe:1"])
         .args([
             "-i",
             input,
@@ -262,18 +295,40 @@ fn spawn(
         ])
         .arg(&target)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     crate::platform::prepare_child(&mut cmd);
 
     match cmd.spawn() {
         Ok(mut child) => {
+            let sent = Arc::new(Mutex::new(Sent {
+                bytes: 0,
+                at: Instant::now(),
+            }));
+            if let Some(stdout) = child.stdout.take() {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    // To the end, or ffmpeg would block on a full pipe.
+                    let mut lines = BufReader::new(stdout).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Some(bytes) = bytes_sent(&line) else {
+                            continue;
+                        };
+                        let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
+                        if bytes > sent.bytes {
+                            *sent = Sent {
+                                bytes,
+                                at: Instant::now(),
+                            };
+                        }
+                    }
+                });
+            }
             let said = Arc::new(Mutex::new(None));
             if let Some(stderr) = child.stderr.take() {
                 let (logs, secrets, said) = (st.logs.clone(), secrets(dest), said.clone());
                 tokio::spawn(async move {
-                    use tokio::io::{AsyncBufReadExt, BufReader};
                     let mut lines = BufReader::new(stderr).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let line = redact(&line, &secrets);
@@ -291,11 +346,12 @@ fn spawn(
                 source: source.into(),
                 target,
                 started: Instant::now(),
+                sent,
                 said,
             });
-            st.status = Status::Running;
+            // The last error stays visible until this attempt works.
+            st.status = Status::Connecting;
             st.retry_at = None;
-            st.last_error = None;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => st.failed(
             &dest.name,
@@ -303,6 +359,12 @@ fn spawn(
         ),
         Err(e) => st.failed(&dest.name, format!("ffmpeg cannot be started: {e}")),
     }
+}
+
+/// From ffmpeg's `-progress` lines. More than 0 means that the destination has
+/// accepted the connection.
+fn bytes_sent(line: &str) -> Option<u64> {
+    line.strip_prefix("total_size=")?.trim().parse().ok()
 }
 
 // ---------- keeping keys out of logs ----------
@@ -374,6 +436,14 @@ mod tests {
             url: url.into(),
             key: key.into(),
             enabled: true,
+        }
+    }
+
+    #[test]
+    fn progress_lines_tell_how_much_went_out() {
+        assert_eq!(bytes_sent("total_size=1048576"), Some(1_048_576));
+        for line in ["total_size=N/A", "speed=1.0x", ""] {
+            assert_eq!(bytes_sent(line), None, "{line}");
         }
     }
 

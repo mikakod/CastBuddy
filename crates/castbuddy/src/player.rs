@@ -17,10 +17,13 @@
 //! mpv encodes as fast as the CPU allows (not realtime), so the pacer task
 //! parses FLV tag timestamps and emits at native speed. It rebases its clock
 //! after stalls (pause) and seeks, so pause/resume never fast-forwards.
+//!
+//! Nothing flows during a pause. MediaMTX ends a stream after 10 seconds of
+//! silence, so resuming from a longer pause starts the pipeline again.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +32,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::config::PLAYER_PATH;
+use crate::config::{Config, PLAYER_PATH};
 use crate::platform::{prepare_child, program};
 use crate::state::SharedState;
 
@@ -39,6 +42,9 @@ const REBASE_BEHIND_MS: i64 = -250;
 const REBASE_AHEAD_MS: i64 = 5_000;
 /// No paced output for this long while not paused => pusher is wedged.
 const HUNG_PACE_MS: i64 = 15_000;
+/// After a longer pause the connection counts as lost. MediaMTX closes it after
+/// 10 seconds, and ffmpeg would only notice when it sends the next frame.
+const SHORT_PAUSE_MS: i64 = 7_000;
 /// Minimum gap between self-heal restarts.
 const RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 /// How long we let ffmpeg flush after mpv finishes before declaring done.
@@ -94,6 +100,51 @@ impl Drop for Ipc {
     }
 }
 
+/// Where to publish and which programs to use.
+pub struct Tools {
+    rtmp_base: String,
+    ffmpeg: String,
+    mpv: String,
+}
+
+impl Tools {
+    pub fn new(cfg: &Config) -> Self {
+        Self {
+            rtmp_base: cfg.mediamtx.local_ingest_url(),
+            ffmpeg: cfg.server.ffmpeg.clone(),
+            mpv: cfg.server.mpv.clone(),
+        }
+    }
+}
+
+/// How the pacer of the current pipeline is doing.
+struct Flow {
+    /// Last time it moved data.
+    moved_ms: AtomicI64,
+    /// ffmpeg took no more data. That ends mpv as well, and must not be
+    /// mistaken for a problem with the file.
+    broke_off: AtomicBool,
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Self {
+            moved_ms: AtomicI64::new(now_ms()),
+            broke_off: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Flow {
+    fn silent_ms(&self) -> i64 {
+        now_ms() - self.moved_ms.load(Ordering::SeqCst)
+    }
+
+    fn broke_off(&self) -> bool {
+        self.broke_off.load(Ordering::SeqCst)
+    }
+}
+
 /// The last thing a helper process complained about.
 type LastLine = Arc<StdMutex<Option<String>>>;
 
@@ -122,8 +173,7 @@ struct Inner {
     encoder: Option<Child>,
     monitor: Option<Child>,
     ffmpeg: Option<Child>,
-    /// Last time the pacer moved data; shared with the pacer task.
-    heartbeat_ms: Arc<AtomicI64>,
+    flow: Arc<Flow>,
     encoder_dead_since: Option<Instant>,
     last_restart: Option<Instant>,
     /// Why mpv / ffmpeg gave up, in their own words.
@@ -150,9 +200,7 @@ impl Player {
         &self,
         file: &str,
         monitor: bool,
-        rtmp_base: &str,
-        ffmpeg_bin: &str,
-        mpv_bin: &str,
+        tools: &Tools,
     ) -> Result<PlayerStatus, String> {
         if !Path::new(file).is_file() {
             return Err(format!("file not found: {file}"));
@@ -165,12 +213,7 @@ impl Player {
             monitor,
             ..Default::default()
         };
-        let bins = Bins {
-            rtmp_base,
-            ffmpeg: ffmpeg_bin,
-            mpv: mpv_bin,
-        };
-        if let Err(e) = spawn_pipeline(&mut inner, &self.ipc, file, None, false, bins).await {
+        if let Err(e) = spawn_pipeline(&mut inner, &self.ipc, file, 0.0, tools).await {
             kill_children(&mut inner);
             inner.status.active = false;
             inner.status.error = Some(e.clone());
@@ -178,7 +221,8 @@ impl Player {
         }
         inner.status.active = true;
         if monitor {
-            if let Err(e) = spawn_monitor(&mut inner, &self.ipc, file, 0.0, false, mpv_bin).await {
+            if let Err(e) = spawn_monitor(&mut inner, &self.ipc, file, 0.0, false, &tools.mpv).await
+            {
                 tracing::warn!("player: local monitor failed to start: {e}");
                 inner.status.monitor = false;
                 inner.status.error = Some(format!("monitor unavailable: {e}"));
@@ -237,18 +281,25 @@ impl Player {
         inner.status.clone()
     }
 
-    pub async fn set_paused(&self, paused: bool) -> Result<PlayerStatus, String> {
+    pub async fn set_paused(&self, paused: bool, tools: &Tools) -> Result<PlayerStatus, String> {
         let mut inner = self.inner.lock().await;
         require_active(&inner)?;
-        ipc_command(
-            &self.ipc.encoder,
-            &[
-                serde_json::json!("set_property"),
-                serde_json::json!("pause"),
-                serde_json::json!(paused),
-            ],
-        )
-        .await?;
+        let lost = inner.flow.silent_ms() > SHORT_PAUSE_MS
+            || child_exited(&mut inner.encoder)
+            || child_exited(&mut inner.ffmpeg);
+        if !paused && inner.status.paused && lost {
+            self.restart(&mut inner, tools).await?;
+        } else {
+            ipc_command(
+                &self.ipc.encoder,
+                &[
+                    serde_json::json!("set_property"),
+                    serde_json::json!("pause"),
+                    serde_json::json!(paused),
+                ],
+            )
+            .await?;
+        }
         if inner.monitor.is_some() {
             let _ = ipc_command(
                 &self.ipc.monitor,
@@ -267,15 +318,18 @@ impl Player {
     pub async fn seek(&self, position: f64) -> Result<PlayerStatus, String> {
         let mut inner = self.inner.lock().await;
         require_active(&inner)?;
-        ipc_command(
-            &self.ipc.encoder,
-            &[
-                serde_json::json!("seek"),
-                serde_json::json!(position),
-                serde_json::json!("absolute"),
-            ],
-        )
-        .await?;
+        // If the stream broke off during a pause, resuming starts it from here.
+        if !(inner.status.paused && child_exited(&mut inner.encoder)) {
+            ipc_command(
+                &self.ipc.encoder,
+                &[
+                    serde_json::json!("seek"),
+                    serde_json::json!(position),
+                    serde_json::json!("absolute"),
+                ],
+            )
+            .await?;
+        }
         if inner.monitor.is_some() {
             let _ = ipc_command(
                 &self.ipc.monitor,
@@ -301,7 +355,7 @@ impl Player {
 
     /// Toggle local monitoring while playing. The stream pipeline is
     /// untouched - the monitor instance is independent, so this is seamless.
-    pub async fn set_monitor(&self, monitor: bool, mpv_bin: &str) -> Result<PlayerStatus, String> {
+    pub async fn set_monitor(&self, monitor: bool, tools: &Tools) -> Result<PlayerStatus, String> {
         let mut inner = self.inner.lock().await;
         if inner.status.monitor == monitor {
             return Ok(inner.status.clone());
@@ -325,7 +379,7 @@ impl Player {
                 .await
                 .and_then(|v| v.as_bool())
                 .unwrap_or(inner.status.paused);
-            spawn_monitor(&mut inner, &self.ipc, &file, pos, paused, mpv_bin).await?;
+            spawn_monitor(&mut inner, &self.ipc, &file, pos, paused, &tools.mpv).await?;
             inner.status.monitor = true;
             tracing::info!("player: monitor on at {pos:.1}s (paused={paused})");
         } else {
@@ -338,15 +392,34 @@ impl Player {
         Ok(inner.status.clone())
     }
 
+    /// Start the stream again where it is now.
+    async fn restart(&self, inner: &mut Inner, tools: &Tools) -> Result<(), String> {
+        let file = inner.status.source.clone().ok_or("nothing is playing")?;
+        if let Some(pos) = self.position().await {
+            inner.status.time_pos = pos;
+        }
+        let pos = inner.status.time_pos;
+        kill_main(inner);
+        spawn_pipeline(inner, &self.ipc, &file, pos, tools).await?;
+        inner.status.paused = false;
+        tracing::info!("player: starting again at {pos:.1}s");
+        Ok(())
+    }
+
+    async fn position(&self) -> Option<f64> {
+        ipc_data(&self.ipc.encoder, "time-pos").await?.as_f64()
+    }
+
     /// Watchdog tick: reap a finished playback, self-heal a broken pusher.
-    pub async fn supervise(&self, rtmp_base: &str, ffmpeg_bin: &str, mpv_bin: &str) {
+    pub async fn supervise(&self, tools: &Tools) {
         let mut inner = self.inner.lock().await;
         if !inner.status.active {
             return;
         }
 
         // mpv exited: normal end-of-file (let ffmpeg flush) or a crash.
-        if child_exited(&mut inner.encoder) {
+        let broke_off = inner.flow.broke_off();
+        if !broke_off && child_exited(&mut inner.encoder) {
             let flushed = child_exited(&mut inner.ffmpeg);
             let timed_out = inner
                 .encoder_dead_since
@@ -383,11 +456,15 @@ impl Player {
             return;
         }
 
-        // mpv alive: is the pusher healthy?
-        let hb_age = now_ms() - inner.heartbeat_ms.load(Ordering::SeqCst);
-        let ff_gone = child_exited(&mut inner.ffmpeg);
-        if !ff_gone && hb_age < HUNG_PACE_MS {
+        // Is the pusher healthy?
+        let silent_ms = inner.flow.silent_ms();
+        let ff_gone = broke_off || child_exited(&mut inner.ffmpeg);
+        if !ff_gone && silent_ms < HUNG_PACE_MS {
             inner.encoder_dead_since = None;
+            // Kept up to date here, because nobody may have the dashboard open.
+            if let Some(pos) = self.position().await {
+                inner.status.time_pos = pos;
+            }
             // Back to normal after a restart that held for a while.
             if inner
                 .last_restart
@@ -399,47 +476,23 @@ impl Player {
             return;
         }
 
-        // Stale heartbeat is legitimate while paused - confirm first.
-        let paused = ipc_data(&self.ipc.encoder, "pause")
-            .await
-            .and_then(|v| v.as_bool())
-            .unwrap_or(inner.status.paused);
-        if paused && !ff_gone {
+        // Silence is normal while paused, and so is that MediaMTX hangs up.
+        if inner.status.paused {
             return;
         }
-
         if inner
             .last_restart
             .is_some_and(|t| t.elapsed() < RESTART_COOLDOWN)
         {
             return;
         }
-        let Some(file) = inner.status.source.clone() else {
-            kill_children(&mut inner);
-            inner.status = PlayerStatus::default();
-            return;
-        };
-        let pos = ipc_data(&self.ipc.encoder, "time-pos")
-            .await
-            .and_then(|v| v.as_f64())
-            .unwrap_or(inner.status.time_pos);
-
         tracing::warn!(
-            "player: pusher unhealthy (ffmpeg_gone={ff_gone}, heartbeat_age={}s) - restarting at {pos:.1}s",
-            hb_age / 1000
+            "player: the stream broke off (ffmpeg_gone={ff_gone}, silent for {}s)",
+            silent_ms / 1000
         );
         let reason = take(&inner.ffmpeg_says);
-        kill_main(&mut inner);
-        let bins = Bins {
-            rtmp_base,
-            ffmpeg: ffmpeg_bin,
-            mpv: mpv_bin,
-        };
-        match spawn_pipeline(&mut inner, &self.ipc, &file, Some(pos), paused, bins).await {
+        match self.restart(&mut inner, tools).await {
             Ok(()) => {
-                inner.status.active = true;
-                inner.status.time_pos = pos;
-                inner.status.paused = paused;
                 inner.status.error = Some(format!(
                     "the stream broke off, reconnecting{}",
                     reason.map(|r| format!(" ({r})")).unwrap_or_default()
@@ -467,15 +520,8 @@ pub async fn watchdog(state: SharedState) {
             _ = tick.tick() => {}
             _ = state.shutdown.cancelled() => break,
         }
-        let (rtmp, ff, mpv) = {
-            let cfg = state.config.read().await;
-            (
-                cfg.mediamtx.local_ingest_url(),
-                cfg.server.ffmpeg.clone(),
-                cfg.server.mpv.clone(),
-            )
-        };
-        state.player.supervise(&rtmp, &ff, &mpv).await;
+        let tools = Tools::new(&*state.config.read().await);
+        state.player.supervise(&tools).await;
     }
     kill_children(&mut *state.player.inner.lock().await);
 }
@@ -528,32 +574,20 @@ fn child_exited(child: &mut Option<Child>) -> bool {
     }
 }
 
-/// Where to publish and which programs to use.
-#[derive(Clone, Copy)]
-struct Bins<'a> {
-    rtmp_base: &'a str,
-    ffmpeg: &'a str,
-    mpv: &'a str,
-}
-
 /// Spawn the stream pipeline: encoder mpv -> pacer -> ffmpeg -> MediaMTX.
-///
-/// `start`/`start_paused` position a (re)spawn mid-file for self-heal.
 async fn spawn_pipeline(
     inner: &mut Inner,
     ipc: &Ipc,
     file: &str,
-    start: Option<f64>,
-    start_paused: bool,
-    bins: Bins<'_>,
+    start: f64,
+    tools: &Tools,
 ) -> Result<(), String> {
-    let target = format!("{}/{}", bins.rtmp_base.trim_end_matches('/'), PLAYER_PATH);
-    inner.heartbeat_ms.store(now_ms(), Ordering::SeqCst);
-    (inner.encoder_says, inner.ffmpeg_says) = Default::default();
+    let target = format!("{}/{PLAYER_PATH}", tools.rtmp_base.trim_end_matches('/'));
+    (inner.flow, inner.encoder_says, inner.ffmpeg_says) = Default::default();
 
     // --- ffmpeg: remux the paced FLV into the local RTMP ingest ---
     // No -re: the pacer owns realtime pacing.
-    let mut ff = Command::new(program(bins.ffmpeg));
+    let mut ff = Command::new(program(&tools.ffmpeg));
     ff.args([
         "-hide_banner",
         "-nostdin",
@@ -576,7 +610,7 @@ async fn spawn_pipeline(
     prepare_child(&mut ff);
     let mut ffmpeg = ff
         .spawn()
-        .map_err(|e| cannot_run("ffmpeg", bins.ffmpeg, &e))?;
+        .map_err(|e| cannot_run("ffmpeg", &tools.ffmpeg, &e))?;
     let ff_stdin = ffmpeg
         .stdin
         .take()
@@ -587,7 +621,7 @@ async fn spawn_pipeline(
 
     // --- encoder mpv: silent + headless by construction (encode mode). ---
     ipc.prepare(&ipc.encoder)?;
-    let mut mp = Command::new(program(bins.mpv));
+    let mut mp = Command::new(program(&tools.mpv));
     // NOTE: this mpv build only accepts the --option=value form for
     // input-ipc-server; the space form writes "Error parsing commandline
     // option" to stdout (= our FLV pipe) and exits 1.
@@ -613,13 +647,8 @@ async fn spawn_pipeline(
         "--oac=aac",
         "--vf-append=format=yuv420p",
     ]);
-    if let Some(pos) = start {
-        if pos > 0.2 {
-            mp.arg(format!("--start={pos}"));
-        }
-    }
-    if start_paused {
-        mp.arg("--pause");
+    if start > 0.2 {
+        mp.arg(format!("--start={start}"));
     }
     mp.arg("--").arg(file);
     mp.stdin(Stdio::null())
@@ -632,7 +661,7 @@ async fn spawn_pipeline(
         Err(e) => {
             let mut ffmpeg = ffmpeg;
             let _ = ffmpeg.start_kill();
-            return Err(cannot_run("mpv", bins.mpv, &e));
+            return Err(cannot_run("mpv", &tools.mpv, &e));
         }
     };
     let mpv_stdout = match encoder.stdout.take() {
@@ -649,8 +678,7 @@ async fn spawn_pipeline(
         tokio::spawn(tag_log("encoder", stderr, inner.encoder_says.clone()));
     }
 
-    let hb = inner.heartbeat_ms.clone();
-    tokio::spawn(pacer(mpv_stdout, ff_stdin, hb));
+    tokio::spawn(pacer(mpv_stdout, ff_stdin, inner.flow.clone()));
 
     inner.encoder = Some(encoder);
     inner.ffmpeg = Some(ffmpeg);
@@ -749,7 +777,7 @@ fn pace(epoch: &mut Option<i64>, ts: i64) -> Duration {
     }
 }
 
-async fn pacer(mut stdout: ChildStdout, mut stdin: ChildStdin, hb: Arc<AtomicI64>) {
+async fn pacer(mut stdout: ChildStdout, mut stdin: ChildStdin, flow: Arc<Flow>) {
     let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
     let mut tmp = vec![0u8; 64 * 1024];
     // FLV header: stage 0 = read the fixed 9 bytes (holds dataOffset),
@@ -830,6 +858,7 @@ async fn pacer(mut stdout: ChildStdout, mut stdin: ChildStdin, hb: Arc<AtomicI64
                 // players can no longer latch onto a half-empty timeline.
                 let queued = pending.len();
                 if stdin.write_all(&pending).await.is_err() {
+                    flow.broke_off.store(true, Ordering::SeqCst);
                     break 'read;
                 }
                 pending.clear();
@@ -844,9 +873,10 @@ async fn pacer(mut stdout: ChildStdout, mut stdin: ChildStdin, hb: Arc<AtomicI64
                 tokio::time::sleep(wait).await;
             }
             if stdin.write_all(&buf[..total]).await.is_err() {
+                flow.broke_off.store(true, Ordering::SeqCst);
                 break 'read;
             }
-            hb.store(now_ms(), Ordering::SeqCst);
+            flow.moved_ms.store(now_ms(), Ordering::SeqCst);
             buf.drain(..total);
         }
     }

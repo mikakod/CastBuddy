@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::access::ClientIp;
 use crate::config::{unix_now, Config, Destination, MediaMtxMode, PublishKey, Share};
+use crate::player::Tools;
 use crate::state::{internal, ApiError, SharedState};
 
 /// Handlers here are all quick (local API + loopback MediaMTX); a ceiling
@@ -1035,15 +1036,9 @@ async fn player_play(
     State(state): State<SharedState>,
     Json(req): Json<PlayRequest>,
 ) -> PlayerReply {
-    let (media_dir, rtmp, ffmpeg, mpv) = {
+    let (media_dir, tools) = {
         let cfg = state.config.read().await;
-        let server = &cfg.server;
-        (
-            server.media_dir.clone(),
-            cfg.mediamtx.local_ingest_url(),
-            server.ffmpeg.clone(),
-            server.mpv.clone(),
-        )
+        (cfg.server.media_dir.clone(), Tools::new(&cfg))
     };
     // Playback is confined to media_dir: the file browser only produces
     // relative paths, and the API must not trust its callers - an absolute
@@ -1059,17 +1054,19 @@ async fn player_play(
     player_reply(
         state
             .player
-            .play(&file.to_string_lossy(), req.monitor, &rtmp, &ffmpeg, &mpv)
+            .play(&file.to_string_lossy(), req.monitor, &tools)
             .await,
     )
 }
 
 async fn player_pause(State(state): State<SharedState>) -> PlayerReply {
-    player_reply(state.player.set_paused(true).await)
+    let tools = Tools::new(&*state.config.read().await);
+    player_reply(state.player.set_paused(true, &tools).await)
 }
 
 async fn player_resume(State(state): State<SharedState>) -> PlayerReply {
-    player_reply(state.player.set_paused(false).await)
+    let tools = Tools::new(&*state.config.read().await);
+    player_reply(state.player.set_paused(false, &tools).await)
 }
 
 #[derive(Deserialize)]
@@ -1097,8 +1094,8 @@ async fn player_monitor(
     State(state): State<SharedState>,
     Json(req): Json<MonitorRequest>,
 ) -> PlayerReply {
-    let mpv = state.config.read().await.server.mpv.clone();
-    player_reply(state.player.set_monitor(req.monitor, &mpv).await)
+    let tools = Tools::new(&*state.config.read().await);
+    player_reply(state.player.set_monitor(req.monitor, &tools).await)
 }
 
 #[cfg(test)]

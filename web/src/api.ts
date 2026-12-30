@@ -11,7 +11,7 @@ export interface Destination {
 export interface DestinationStatus extends Destination {
   /** The URL without anything secret in it. */
   shown_url: string;
-  state: "running" | "waiting" | "backoff" | "stopped";
+  state: "running" | "connecting" | "waiting" | "backoff" | "stopped";
   last_error: string | null;
   logs: string[];
 }

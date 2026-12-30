@@ -75,7 +75,8 @@ webrtc_bind = "127.0.0.1"
 # Hostname in the addresses for guests (default: the one from public-url):
 # public_host = "stream.example.com"
 
-# true = refuse streams to any name but ingest, player and your stream keys.
+# Only "ingest", "player" and the names of your stream keys can go live.
+# true = MediaMTX does not even know other names (an extra lock).
 strict = false
 
 # Destinations, stream keys and share links are created in the dashboard and

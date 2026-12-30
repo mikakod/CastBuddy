@@ -73,6 +73,9 @@ export default function Player({ hasScreen }: { hasScreen: boolean }) {
               Stop
             </button>
           </div>
+          {status.paused && (
+            <p className="hint">After 10 seconds of pause the stream goes off the air. “Resume” brings it back.</p>
+          )}
         </>
       ) : (
         <p className="hint">Pick a file and it goes live, as the stream “player”.</p>

@@ -205,6 +205,7 @@ code {
   color: var(--text-dim);
 }
 
+.state-dot.state-connecting,
 .state-dot.state-backoff {
   background: var(--yellow);
 }

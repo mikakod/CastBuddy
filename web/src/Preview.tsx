@@ -56,7 +56,17 @@ function Screen({ path }: { path: string }) {
     setPlaying(true);
     if (Hls.isSupported()) {
       const hls = new Hls({ liveSyncDurationCount: 2, maxBufferLength: 10, backBufferLength: 30 });
-      end.current = () => hls.destroy();
+      // A stream that just started has a gap at the beginning, and hls.js can get
+      // stuck in it. Go to where the video is.
+      const skipGap = window.setInterval(() => {
+        const from = v.buffered.length ? v.buffered.start(0) : 0;
+        if (v.currentTime < from && v.readyState < 3) v.currentTime = from;
+      }, 1000);
+      end.current = () => {
+        window.clearInterval(skipGap);
+        hls.destroy();
+      };
+      hls.on(Hls.Events.MANIFEST_PARSED, () => void v.play().catch(() => {}));
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) stop(`The preview stopped (${data.details}).`);
       });

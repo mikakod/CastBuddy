@@ -12,6 +12,7 @@ const PRESETS: [string, string][] = [
 
 const STATES: Record<DestinationStatus["state"], string> = {
   running: "on air",
+  connecting: "connecting",
   waiting: "waiting for a stream",
   backoff: "retrying",
   stopped: "off",

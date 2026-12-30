@@ -52,10 +52,15 @@
     }
   }
 
-  // After a pause or a bad connection, continue live instead of forever late.
   function catchUp() {
-    var live = hls && hls.liveSyncPosition;
-    if (live && !video.paused && live - video.currentTime > MAX_LAG) video.currentTime = live;
+    if (!hls || video.paused) return;
+    var live = hls.liveSyncPosition;
+    var from = video.buffered.length ? video.buffered.start(0) : 0;
+    // A stream that just started has a gap at the beginning, and hls.js can get
+    // stuck in it. Go to where the video is.
+    if (video.currentTime < from && video.readyState < 3) video.currentTime = from;
+    // After a pause or a bad connection, continue live instead of forever late.
+    else if (live && live - video.currentTime > MAX_LAG) video.currentTime = live;
   }
 
   // Browsers only autoplay without sound; one tap turns it on.
@@ -68,7 +73,7 @@
     video.addEventListener(event, showSoundButton);
   });
   video.addEventListener("play", catchUp);
-  setInterval(catchUp, 5000);
+  setInterval(catchUp, 1000);
 
   start();
 })();
