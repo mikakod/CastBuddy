@@ -1,126 +1,161 @@
-//! Access logging + abuse protection for the public share listener.
+//! Who is asking, how often, and what gets written down about it.
 //!
-//! Design goals (deliberately low-noise, useful for troubleshooting):
-//! - first request of a viewer session is logged at info with the client IP;
-//! - steady-state media requests (playlist/segment polling) stay at debug;
-//! - downloads and denied (invalid/expired) share keys are always visible;
-//! - a per-IP token bucket keeps floods from drowning the logs or the box.
+//! The log is meant for troubleshooting, so it stays short: the first request
+//! of a viewer session is one line, the thousands of playlist and segment
+//! requests after it are none. Nothing a visitor sends can grow the log or
+//! the memory of the daemon without limit.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
-use tokio::sync::Mutex;
+use ipnet::IpNet;
 
-/// Sustained requests/second per IP on the share listener. HLS viewers sit
-/// around 2-5 req/s; the burst covers a player's startup fan-out of segment
-/// fetches. Anything faster than this is either a broken player or an abuser.
-pub const SHARE_RATE_PER_SEC: f64 = 25.0;
-pub const SHARE_BURST: f64 = 60.0;
+use crate::config::parse_network;
 
-/// Client IP: the last `X-Forwarded-For` hop when a reverse proxy (Tailscale
-/// Serve, Caddy) fronts the listener, else the socket peer. The LAST hop is
-/// the only trustworthy one: a proxy APPENDS the address it actually saw,
-/// while any earlier hops are supplied by the client and can be forged.
-///
-/// The header is only honored when the socket peer is loopback - i.e. a
-/// proxy running on this machine, the topology the docs recommend. On a
-/// directly-exposed listener the header is entirely client-supplied, so
-/// trusting it there would let an abuser rotate fake IPs to bypass the
-/// per-IP rate limit and forge addresses in the access log; the real
-/// socket peer is used instead.
-pub fn client_ip(headers: &HeaderMap, remote: Option<SocketAddr>) -> String {
-    let from_socket = remote
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let peer_is_local = remote.is_some_and(|a| a.ip().is_loopback());
-    if peer_is_local {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(last) = xff.rsplit(',').next() {
-                let t = last.trim();
-                if !t.is_empty() && t.len() <= 64 {
-                    return t.to_string();
-                }
-            }
-        }
+/// Requests per second and address on the share listener. One low-latency
+/// viewer needs about 20, and a whole household (or everybody, behind Docker
+/// Desktop) can share one address - so this is there to stop floods, not to
+/// be noticed by viewers.
+pub const SHARE_RATE_PER_SEC: f64 = 500.0;
+pub const SHARE_BURST: f64 = 1000.0;
+
+/// The visitor's address, resolved once per request (see `server`).
+#[derive(Clone, Copy, Debug)]
+pub struct ClientIp(pub IpAddr);
+
+impl std::fmt::Display for ClientIp {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
     }
-    from_socket
 }
 
-/// Dedup helper: "log the first event per key, suppress repeats for a while".
-/// Keys are `"<kind>|<ip>|<subject>"`, so one noisy viewer can never drown
-/// out other IPs in the log.
+/// Reverse proxies whose `X-Forwarded-For` header is believed. A proxy on
+/// this machine always is; from anywhere else the header is just something
+/// the visitor typed, and trusting it would let them pick the address that
+/// ends up in the log and the rate limiter.
+pub struct TrustedProxies(Vec<IpNet>);
+
+impl TrustedProxies {
+    pub fn new(configured: &[String]) -> Self {
+        Self(configured.iter().filter_map(|s| parse_network(s)).collect())
+    }
+
+    pub fn trusts(&self, ip: IpAddr) -> bool {
+        ip.is_loopback() || self.0.iter().any(|net| net.contains(&ip))
+    }
+
+    /// Proxies append the address they saw, so the list is read from its end:
+    /// the first address that is not one of our proxies is the visitor.
+    /// Everything before it was sent by the visitor and proves nothing.
+    pub fn client_ip(&self, headers: &HeaderMap, peer: IpAddr) -> ClientIp {
+        let mut client = peer.to_canonical();
+        // Several header lines form one list, in order.
+        let hops: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .collect();
+        for hop in hops.iter().rev() {
+            match parse_hop(hop) {
+                Some(ip) if self.trusts(client) => client = ip,
+                _ => break,
+            }
+        }
+        ClientIp(client)
+    }
+}
+
+/// `1.2.3.4`, `1.2.3.4:5678`, `2001:db8::1` or `[2001:db8::1]:443`.
+fn parse_hop(hop: &str) -> Option<IpAddr> {
+    let hop = hop.trim();
+    hop.parse::<IpAddr>()
+        .or_else(|_| hop.parse::<SocketAddr>().map(|a| a.ip()))
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
+/// What counts as "one visitor": an IPv4 address, or the /64 every IPv6
+/// connection gets to pick its addresses from.
+pub fn visitor(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (!0u128 << 64))),
+    }
+}
+
+/// "Log the first event, then stay quiet for a while."
+#[derive(Default)]
 pub struct AccessLog {
-    seen: Mutex<HashMap<String, Instant>>,
+    quiet_until: Mutex<HashMap<String, Instant>>,
 }
 
 impl AccessLog {
-    pub fn new() -> Self {
-        Self {
-            seen: Mutex::new(HashMap::new()),
-        }
-    }
+    const MAX_ENTRIES: usize = 10_000;
 
-    /// True if this (kind, ip, subject) hasn't been logged within `cooldown`.
-    pub async fn first(&self, kind: &str, ip: &str, subject: &str, cooldown: Duration) -> bool {
-        let key = format!("{kind}|{ip}|{subject}");
+    /// True if this (kind, visitor, subject) was not logged within `cooldown`.
+    /// `subject` must be something we know (a share id), never visitor input.
+    pub fn first(&self, kind: &str, ip: ClientIp, subject: &str, cooldown: Duration) -> bool {
+        let key = format!("{kind}|{}|{subject}", visitor(ip.0));
         let now = Instant::now();
-        let mut map = self.seen.lock().await;
-        if map.len() > 4096 {
-            map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(3600));
+        let mut map = self.quiet_until.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= Self::MAX_ENTRIES {
+            map.retain(|_, until| *until > now);
+            if map.len() >= Self::MAX_ENTRIES {
+                map.clear(); // a few repeated lines are better than no bound
+            }
         }
         match map.get(&key) {
-            Some(t) if now.duration_since(*t) < cooldown => false,
+            Some(until) if *until > now => false,
             _ => {
-                map.insert(key, now);
+                map.insert(key, now + cooldown);
                 true
             }
         }
     }
 }
 
-impl Default for AccessLog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Per-IP token bucket. Shared across tasks behind an Arc.
+/// Token bucket per visitor.
 pub struct RateLimiter {
-    inner: Arc<Mutex<HashMap<String, (f64, Instant)>>>,
+    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
     rate: f64,
     burst: f64,
 }
 
 impl RateLimiter {
+    const MAX_BUCKETS: usize = 50_000;
+
     pub fn new(rate: f64, burst: f64) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            buckets: Mutex::new(HashMap::new()),
             rate,
             burst,
         }
     }
 
-    /// Consume one token for `ip`; false = caller should reject with 429.
-    pub async fn allow(&self, ip: &str) -> bool {
+    /// Take one token; false = answer 429.
+    pub fn allow(&self, ip: ClientIp) -> bool {
         let now = Instant::now();
-        let mut map = self.inner.lock().await;
-        if map.len() > 10_000 {
-            // Idle IPs (no traffic for 5 minutes) drop out entirely.
-            map.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(300));
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= Self::MAX_BUCKETS {
+            // A bucket that had time to fill up again says nothing anymore.
+            let full_after = Duration::from_secs_f64(self.burst / self.rate);
+            map.retain(|_, (_, at)| now.duration_since(*at) < full_after);
+            if map.len() >= Self::MAX_BUCKETS {
+                map.clear();
+            }
         }
-        let entry = map.entry(ip.to_string()).or_insert((self.burst, now));
-        let dt = now.duration_since(entry.1).as_secs_f64();
-        entry.0 = (entry.0 + dt * self.rate).min(self.burst);
-        entry.1 = now;
-        if entry.0 >= 1.0 {
-            entry.0 -= 1.0;
-            true
-        } else {
-            false
+        let (tokens, at) = map.entry(visitor(ip.0)).or_insert((self.burst, now));
+        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * self.rate).min(self.burst);
+        *at = now;
+        let ok = *tokens >= 1.0;
+        if ok {
+            *tokens -= 1.0;
         }
+        ok
     }
 }
 
@@ -128,53 +163,99 @@ impl RateLimiter {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn rate_limiter_bursts_then_throttles() {
-        let rl = RateLimiter::new(1.0, 3.0);
-        assert!(rl.allow("a").await);
-        assert!(rl.allow("a").await);
-        assert!(rl.allow("a").await);
-        assert!(!rl.allow("a").await, "burst of 3 must be exhausted");
-        assert!(rl.allow("b").await, "other IPs are unaffected");
+    fn ip(s: &str) -> ClientIp {
+        ClientIp(s.parse().unwrap())
     }
 
-    #[tokio::test]
-    async fn access_log_dedups_within_cooldown() {
-        let log = AccessLog::new();
-        let cd = Duration::from_secs(60);
-        assert!(log.first("watch", "1.2.3.4", "share1", cd).await);
-        assert!(!log.first("watch", "1.2.3.4", "share1", cd).await);
-        assert!(log.first("watch", "1.2.3.4", "share2", cd).await);
-        assert!(log.first("watch", "5.6.7.8", "share1", cd).await);
+    fn resolve(proxies: &[&str], peer: &str, xff: &[&str]) -> String {
+        let mut headers = HeaderMap::new();
+        for line in xff {
+            headers.append("x-forwarded-for", line.parse().unwrap());
+        }
+        let proxies: Vec<String> = proxies.iter().map(|s| s.to_string()).collect();
+        TrustedProxies::new(&proxies)
+            .client_ip(&headers, peer.parse().unwrap())
+            .to_string()
     }
 
     #[test]
-    fn xff_last_hop_wins_over_socket_and_forged_hops() {
-        let mut h = HeaderMap::new();
-        // The client can prepend any address it likes; the proxy appends the
-        // real one last, and that hop must be the one we trust.
-        h.insert(
-            "x-forwarded-for",
-            "6.6.6.6, 198.51.100.7, 203.0.113.9".parse().unwrap(),
+    fn a_visitor_cannot_choose_their_address() {
+        // The proxy appends the real one last, whatever was sent before it.
+        assert_eq!(
+            resolve(&[], "127.0.0.1", &["6.6.6.6, 198.51.100.7, 203.0.113.9"]),
+            "203.0.113.9"
         );
-        let addr: SocketAddr = "127.0.0.1:5555".parse().unwrap();
-        assert_eq!(client_ip(&h, Some(addr)), "203.0.113.9");
-        // No proxy header at all: socket peer, not a spoofable string.
-        assert_eq!(client_ip(&HeaderMap::new(), Some(addr)), "127.0.0.1");
+        // Same when the proxy adds a header line of its own (HAProxy).
+        assert_eq!(
+            resolve(&[], "127.0.0.1", &["6.6.6.6", "203.0.113.9"]),
+            "203.0.113.9"
+        );
+        // Reached directly, the header is the visitor's own invention - also
+        // from the LAN, where every device could send it.
+        assert_eq!(resolve(&[], "203.0.113.50", &["9.9.9.9"]), "203.0.113.50");
+        assert_eq!(resolve(&[], "192.168.1.5", &["9.9.9.9"]), "192.168.1.5");
+        // Garbage never replaces an address we know.
+        assert_eq!(resolve(&[], "127.0.0.1", &["fake\tline"]), "127.0.0.1");
+        assert_eq!(resolve(&[], "127.0.0.1", &[]), "127.0.0.1");
     }
 
     #[test]
-    fn xff_is_ignored_from_non_loopback_peers() {
-        // Directly-exposed listener: the header is client-supplied, so it
-        // must NOT override the socket peer - otherwise a flooders' rotating
-        // fake IPs dodge the per-IP rate limit and forge the access log.
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "9.9.9.9".parse().unwrap());
-        let remote: SocketAddr = "203.0.113.50:40000".parse().unwrap();
-        assert_eq!(client_ip(&h, Some(remote)), "203.0.113.50");
-        // A LAN-hosted proxy is not trusted either: on a LAN-exposed
-        // listener every device could forge it.
-        let lan: SocketAddr = "192.168.1.5:40000".parse().unwrap();
-        assert_eq!(client_ip(&h, Some(lan)), "192.168.1.5");
+    fn configured_proxies_are_seen_through() {
+        let caddy = &["172.18.0.0/16"];
+        assert_eq!(
+            resolve(caddy, "172.18.0.5", &["203.0.113.9"]),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            resolve(caddy, "172.18.0.5", &["6.6.6.6, 203.0.113.9, 172.18.0.7"]),
+            "203.0.113.9"
+        );
+        assert_eq!(resolve(caddy, "172.19.0.5", &["203.0.113.9"]), "172.19.0.5");
+        // Notations seen in the wild.
+        assert_eq!(resolve(&[], "::1", &["203.0.113.9:4711"]), "203.0.113.9");
+        assert_eq!(resolve(&[], "::1", &["[2001:db8::1]:443"]), "2001:db8::1");
+        assert_eq!(
+            resolve(caddy, "::ffff:172.18.0.5", &["203.0.113.9"]),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_bursts_then_throttles() {
+        let rl = RateLimiter::new(1.0, 3.0);
+        assert!((0..3).all(|_| rl.allow(ip("192.0.2.1"))));
+        assert!(!rl.allow(ip("192.0.2.1")), "burst of 3 must be exhausted");
+        assert!(rl.allow(ip("192.0.2.2")), "other addresses are unaffected");
+        // All addresses of one IPv6 connection share a bucket.
+        assert!((1..=3).all(|i| rl.allow(ip(&format!("2001:db8::{i}")))));
+        assert!(!rl.allow(ip("2001:db8::4")));
+        assert!(rl.allow(ip("2001:db8:0:1::1")));
+    }
+
+    #[test]
+    fn access_log_dedups_within_cooldown() {
+        let log = AccessLog::default();
+        let minute = Duration::from_secs(60);
+        assert!(log.first("watch", ip("1.2.3.4"), "share1", minute));
+        assert!(!log.first("watch", ip("1.2.3.4"), "share1", minute));
+        assert!(log.first("watch", ip("1.2.3.4"), "share2", minute));
+        assert!(log.first("watch", ip("5.6.7.8"), "share1", minute));
+        assert!(log.first("deny", ip("1.2.3.4"), "", Duration::ZERO));
+        assert!(
+            log.first("deny", ip("1.2.3.4"), "", Duration::ZERO),
+            "cooldown over"
+        );
+    }
+
+    #[test]
+    fn memory_stays_bounded_under_a_flood() {
+        let (log, rl) = (AccessLog::default(), RateLimiter::new(1.0, 60.0));
+        for i in 0..120_000u32 {
+            let ip = ClientIp(IpAddr::V4(i.into()));
+            log.first("deny", ip, "", Duration::from_secs(300));
+            rl.allow(ip);
+        }
+        assert!(log.quiet_until.lock().unwrap().len() <= AccessLog::MAX_ENTRIES);
+        assert!(rl.buckets.lock().unwrap().len() <= RateLimiter::MAX_BUCKETS);
     }
 }

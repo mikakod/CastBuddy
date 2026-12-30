@@ -42,6 +42,14 @@ pub fn mediamtx_hash(password: &str) -> String {
     format!("sha256:{}", STANDARD.encode(digest))
 }
 
+/// Short content hash, for URLs that change whenever the file does.
+pub fn fingerprint(content: &[u8]) -> String {
+    Sha256::digest(content)[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

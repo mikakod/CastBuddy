@@ -4,63 +4,78 @@
 //!
 //! Security model:
 //! - a request only succeeds if the URL contains a valid, unexpired share id
-//!   (128 bits of CSPRNG entropy - not guessable, revocable by deleting);
-//! - file access is confined to the share's target directory under
-//!   `server.media_dir` (component + canonicalize containment checks);
-//! - live pages proxy MediaMTX's HLS endpoint, which listens on localhost.
+//!   (128 bits of CSPRNG entropy); revoking a link also ends the downloads
+//!   that are already running;
+//! - file access is confined to the share's target under `server.media_dir`
+//!   (checked after resolving symlinks). Hidden files and CastBuddy's own
+//!   (config, keys, logs) are never served, whatever folder is shared;
+//! - live pages proxy MediaMTX's HLS endpoint, which listens on localhost;
+//! - nothing is loaded from third parties.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{LazyLock, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Path as UrlPath, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Extension, Path as UrlPath, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{BoxError, Router};
+use bytes::Bytes;
 use futures_core::Stream;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, Share};
+use crate::access::{visitor, ClientIp};
+use crate::config::{unix_now, Config, Share};
 use crate::state::SharedState;
 
-/// Cooldowns for the "first event per viewer session" dedup.
+/// Cooldowns for "log the first event, then stay quiet".
 const PAGE_COOLDOWN: Duration = Duration::from_secs(300);
-const MEDIA_COOLDOWN: Duration = Duration::from_secs(300);
 const DENY_COOLDOWN: Duration = Duration::from_secs(300);
-const LISTING_COOLDOWN: Duration = Duration::from_secs(60);
+const FILE_COOLDOWN: Duration = Duration::from_secs(60);
 
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
+        // Below /watch/ so that a reverse proxy which only forwards /watch/*
+        // and /d/* covers it. Real ids are upper case, so no clash.
+        .route("/watch/_assets/{file}", get(asset))
         .route("/watch/{key}", get(watch_page))
-        .route("/watch/{key}/", get(watch_page))
+        .route(
+            "/watch/{key}/",
+            get(|UrlPath(key): UrlPath<String>| async move { redirect(&format!("../{key}")) }),
+        )
         .route("/watch/{key}/{file}", get(watch_proxy))
         .route("/d/{key}", get(download_root))
+        .route("/d/{key}/", get(download_root))
         .route("/d/{key}/{*rest}", get(download_rest))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit,
+        ))
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }
 
-/// Per-IP token bucket in front of everything public: keeps a flood (or a
-/// broken player) from drowning the logs or the machine.
+/// Token bucket per visitor in front of everything public: keeps a flood (or
+/// a broken player) from drowning the machine.
 async fn rate_limit(
     State(state): State<SharedState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(ip): Extension<ClientIp>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let ip = crate::access::client_ip(request.headers(), Some(addr));
-    if state.rate.allow(&ip).await {
+    if state.rate.allow(ip) {
         return next.run(request).await;
     }
-    if state.access.first("ratelimit", &ip, "", DENY_COOLDOWN).await {
+    if state.access.first("ratelimit", ip, "", DENY_COOLDOWN) {
         tracing::warn!(target: "access", "share: rate limited ip={ip}");
     }
     (
@@ -76,525 +91,748 @@ async fn security_headers(
     next: axum::middleware::Next,
 ) -> Response {
     let mut resp = next.run(request).await;
-    let h = resp.headers_mut();
-    h.entry(header::X_CONTENT_TYPE_OPTIONS)
-        .or_insert(HeaderValue::from_static("nosniff"));
-    h.entry("referrer-policy")
-        .or_insert(HeaderValue::from_static("no-referrer"));
-    h.entry("x-frame-options")
-        .or_insert(HeaderValue::from_static("DENY"));
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("x-frame-options", "DENY"),
+        ("x-robots-tag", "noindex, nofollow"),
+    ] {
+        resp.headers_mut().insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
     resp
 }
 
+/// Enough of a key to recognise a link in the log, not enough to use it.
+/// Visitors can type anything here, so nothing but letters and digits passes.
 fn short(key: &str) -> String {
-    if key.len() > 8 {
-        format!("{}...", &key[..8])
-    } else {
-        key.to_string()
-    }
+    let head = key
+        .chars()
+        .take(8)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '?' });
+    head.chain(
+        key.chars()
+            .nth(8)
+            .map(|_| "...")
+            .unwrap_or_default()
+            .chars(),
+    )
+    .collect()
 }
 
-/// Log a denied request at most once per IP per cooldown, then 404 like
-/// everything else (no oracle for which part of the URL was wrong).
-async fn deny(state: &SharedState, ip: &str, key: &str) -> Response {
-    if state.access.first("denied", ip, key, DENY_COOLDOWN).await {
+/// 404 like everything else (no hint about which part of the URL was wrong),
+/// logged at most once per visitor and cooldown.
+fn deny(state: &SharedState, ip: ClientIp, key: &str) -> Response {
+    if state.access.first("denied", ip, "", DENY_COOLDOWN) {
         tracing::warn!(target: "access", "share: ip={ip} denied unknown/expired key {}", short(key));
     }
     not_found()
-}
-
-/// The public root says what this server actually is and records what the
-/// access log actually does - honest transparency instead of a fake
-/// compliance banner. Matches the implementation exactly: no cookies, no
-/// tracking, IP recording is the only personal data and can be disabled
-/// (`enable-logging = false`).
-async fn index() -> &'static str {
-    "CastBuddy share server\n\
-     \n\
-     Shares are private links issued by the server owner:\n\
-     /watch/<key> streams, /d/<key> delivers files. Without a valid link\n\
-     there is nothing to see here.\n\
-     \n\
-     Privacy: opening a share link records your IP address in this\n\
-     server's access log, used only for rate limiting and abuse handling.\n\
-     No cookies, no tracking, no third-party content; nothing is sold or\n\
-     shared. The server owner can disable IP recording entirely, in which\n\
-     case no personal data is retained at all.\n"
-}
-
-fn find_share(cfg: &Config, key: &str) -> Option<Share> {
-    cfg.shares
-        .iter()
-        .find(|s| s.id == key && !s.is_expired())
-        .cloned()
 }
 
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+/// Every link this server produces is relative: a reverse proxy may serve it
+/// below a path of its own, like https://example.com/stream/.
+fn redirect(to: &str) -> Response {
+    let to: String = to
+        .split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, to),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+    )
+        .into_response()
+}
+
+/// The public root says what this server is and what it records. Keep it true
+/// to the implementation.
+async fn index() -> &'static str {
+    "CastBuddy share server\n\
+     \n\
+     Shares are private links issued by the server owner:\n\
+     /watch/<key> plays streams, /d/<key> delivers files. Without a valid\n\
+     link there is nothing to see here.\n\
+     \n\
+     Privacy: unless the owner turned it off, opening a share link records\n\
+     your IP address, the time and what was opened in this server's log, for\n\
+     troubleshooting and against abuse. Your address is also kept in memory\n\
+     for a short while to limit the request rate. No cookies, no tracking,\n\
+     nothing is loaded from or sent to third parties.\n"
+}
+
+/// The share behind `key`, if it exists, has not expired and is of a kind
+/// that `kinds` allows.
+async fn find_share(state: &SharedState, key: &str, kinds: &[&str]) -> Option<Share> {
+    let cfg = state.config.read().await;
+    cfg.shares
+        .iter()
+        .find(|s| s.id == key && !s.is_expired() && kinds.contains(&s.kind.as_str()))
+        .cloned()
+}
+
+// ---------- ending what a revoked link started ----------
+
+/// The links that exist, each with a token that ends its running downloads.
+#[derive(Default)]
+pub struct OpenShares(Mutex<HashMap<String, CancellationToken>>);
+
+impl OpenShares {
+    /// None = the link was revoked while the request was being worked on.
+    fn token(&self, id: &str) -> Option<CancellationToken> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Learn about new links and end everything that belongs to removed ones.
+    pub fn follow(&self, cfg: &Config) {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|id, token| {
+            let exists = cfg.shares.iter().any(|s| s.id == *id);
+            if !exists {
+                token.cancel();
+            }
+            exists
+        });
+        for share in &cfg.shares {
+            open.entry(share.id.clone()).or_default();
+        }
+    }
+}
+
+/// Response body that breaks off when the link is revoked or expires.
+struct Revocable<S> {
+    inner: S,
+    over: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+fn revocable<S, E>(state: &SharedState, share: &Share, inner: S) -> Body
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Into<BoxError> + 'static,
+{
+    let token = state.open_shares.token(&share.id);
+    let left =
+        (share.expires != 0).then(|| Duration::from_secs(share.expires.saturating_sub(unix_now())));
+    let over = async move {
+        match (token, left) {
+            (Some(token), Some(left)) => drop(tokio::time::timeout(left, token.cancelled()).await),
+            (Some(token), None) => token.cancelled().await,
+            (None, _) => {}
+        }
+    };
+    Body::from_stream(Revocable {
+        inner,
+        over: Some(Box::pin(over)),
+    })
+}
+
+impl<S, E> Stream for Revocable<S>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Into<BoxError>,
+{
+    type Item = Result<Bytes, BoxError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.over.as_mut().map(|over| over.as_mut().poll(cx)) {
+            Some(Poll::Pending) => Pin::new(&mut this.inner).poll_next(cx).map_err(Into::into),
+            Some(Poll::Ready(())) => {
+                this.over = None;
+                Poll::Ready(Some(Err("the link was revoked or has expired".into())))
+            }
+            None => Poll::Ready(None),
+        }
+    }
+}
+
 // ---------- live watch pages ----------
+
+const WATCH_HTML: &str = include_str!("../assets/watch.html");
+/// Only our own files; `blob:` is what hls.js feeds the video from.
+const WATCH_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                         media-src 'self' blob:; worker-src blob:; base-uri 'none'; form-action 'none'; \
+                         frame-ancestors 'none'";
+
+/// (file name, content type, content). hls.js is Apache-2.0 licensed, see
+/// assets/hls.LICENSE.txt, and the exact file from the npm package.
+const ASSETS: [(&str, &str, &[u8]); 4] = [
+    (
+        "watch.css",
+        "text/css; charset=utf-8",
+        include_bytes!("../assets/watch.css"),
+    ),
+    (
+        "watch.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../assets/watch.js"),
+    ),
+    (
+        "hls.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../assets/hls.min.js"),
+    ),
+    (
+        "hls.LICENSE.txt",
+        "text/plain; charset=utf-8",
+        include_bytes!("../assets/hls.LICENSE.txt"),
+    ),
+];
+
+/// The watch page with asset links (relative to /watch/) that change whenever
+/// the content does, so browsers can keep the files for good.
+static WATCH_PAGE: LazyLock<String> = LazyLock::new(|| {
+    ASSETS
+        .iter()
+        .fold(WATCH_HTML.to_string(), |page, (name, _, content)| {
+            let url = format!("_assets/{name}?v={}", crate::keys::fingerprint(content));
+            page.replace(&format!("{{{{{name}}}}}"), &url)
+        })
+});
+
+async fn asset(UrlPath(file): UrlPath<String>) -> Response {
+    match ASSETS.iter().find(|(name, _, _)| *name == file) {
+        Some((_, content_type, content)) => (
+            [
+                (header::CONTENT_TYPE, *content_type),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            *content,
+        )
+            .into_response(),
+        None => not_found(),
+    }
+}
 
 async fn watch_page(
     State(state): State<SharedState>,
-    UrlPath((key,)): UrlPath<(String,)>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    Extension(ip): Extension<ClientIp>,
+    UrlPath(key): UrlPath<String>,
 ) -> Response {
-    let ip = crate::access::client_ip(&headers, Some(addr));
-    let cfg = state.config.read().await;
-    let Some(share) = find_share(&cfg, &key) else {
-        return deny(&state, &ip, &key).await;
+    let Some(share) = find_share(&state, &key, &["live"]).await else {
+        return deny(&state, ip, &key);
     };
-    if share.kind != "live" {
-        return deny(&state, &ip, &key).await;
+    if state.access.first("watch-page", ip, &key, PAGE_COOLDOWN) {
+        tracing::info!(target: "access", "share: ip={ip} opened watch {:?} ({})", share.name, short(&key));
     }
-    drop(cfg);
-    if state.access.first("watch-page", &ip, &key, PAGE_COOLDOWN).await {
-        tracing::info!(
-            target: "access",
-            "share: ip={ip} opened watch `{}` ({})", share.name, short(&key)
-        );
-    }
-    let title = html_escape(&share.name);
-    let page = format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
-<title>{title} - CastBuddy</title>
-<style>
-  html, body {{ margin: 0; height: 100%; background: #0b0d10; color: #e6e9ee; font-family: system-ui, sans-serif; }}
-  video {{ width: 100%; height: 100%; object-fit: contain; background: #000; }}
-  #msg {{ display: none; position: fixed; top: 45%; width: 100%; text-align: center; color: #9aa4b2; font-size: 14px; }}
-  .tag {{ position: fixed; top: 10px; left: 12px; font-size: 12px; opacity: .55; pointer-events: none; }}
-</style>
-</head>
-<body>
-<video id="v" controls autoplay playsinline muted></video>
-<div id="msg">Stream offline — retrying…</div>
-<span class="tag">{title} &middot; CastBuddy</span>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js" integrity="sha384-cciJ0zi8d1uMKC2zJd7jvPY4HQt7W4ByUI/FlMkltvBi31aW61rcpVBhpmW8/NwX" crossorigin="anonymous"></script>
-<script>
-  (function () {{
-    var video = document.getElementById("v");
-    var msg = document.getElementById("msg");
-    var src = location.pathname.replace(/\/+$/, "") + "/index.m3u8";
-    function offline() {{
-      msg.style.display = "block";
-      setTimeout(boot, 5000);
-    }}
-    function boot() {{
-      msg.style.display = "none";
-      if (video.canPlayType("application/vnd.apple.mpegurl")) {{
-        video.src = src;                       // Safari / native HLS
-        video.onerror = offline;
-      }} else if (window.Hls && Hls.isSupported()) {{
-        var h = new Hls({{ maxBufferLength: 6, liveSyncDurationCount: 2, maxMaxBufferLength: 30 }});
-        h.loadSource(src);
-        h.attachMedia(video);
-        h.on(Hls.Events.ERROR, function (_ev, data) {{
-          if (data.fatal) {{
-            try {{ h.destroy(); }} catch (e) {{}}
-            offline();
-          }}
-        }});
-      }} else {{
-        document.body.insertAdjacentHTML("beforeend",
-          "<p style='padding:1em'>Your browser can't play HLS. Open the .m3u8 link directly in VLC.</p>");
-      }}
-    }}
-    boot();
-  }})();
-</script>
-</body>
-</html>
-"#
-    );
+    let page = WATCH_PAGE.replace("{{title}}", &html_escape(&share.name));
     (
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, WATCH_CSP),
+        ],
         Html(page),
     )
         .into_response()
 }
 
-/// Response body wrapper that logs when a client walks away mid-stream
-/// (tab closed, VLC quit) instead of letting the disconnect vanish silently.
-struct DropLog<S> {
-    inner: S,
-    tag: String,
-    finished: bool,
-}
-
-impl<S> Stream for DropLog<S>
-where
-    S: Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin,
-{
-    type Item = reqwest::Result<bytes::Bytes>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_next(cx) {
-            Poll::Ready(Some(Err(e))) => {
-                this.finished = true;
-                tracing::warn!(target: "access", "share: upstream stream error ({}): {e}", this.tag);
-                Poll::Ready(Some(Err(e)))
-            }
-            Poll::Ready(None) => {
-                this.finished = true;
-                Poll::Ready(None)
-            }
-            other => other,
-        }
-    }
-}
-
-impl<S> Drop for DropLog<S> {
-    fn drop(&mut self) {
-        if !self.finished {
-            tracing::info!(target: "access", "share: viewer connection closed ({})", self.tag);
-        }
-    }
-}
-
 async fn watch_proxy(
     State(state): State<SharedState>,
+    Extension(ip): Extension<ClientIp>,
     UrlPath((key, file)): UrlPath<(String, String)>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    let ip = crate::access::client_ip(&headers, Some(addr));
-    if !is_safe_name(&file) {
-        return not_found();
-    }
-    let cfg = state.config.read().await;
-    let Some(share) = find_share(&cfg, &key) else {
-        return deny(&state, &ip, &key).await;
+    let Some(share) = find_share(&state, &key, &["live"]).await else {
+        return deny(&state, ip, &key);
     };
-    if share.kind != "live" {
-        return deny(&state, &ip, &key).await;
-    }
     // Defense in depth: live targets are validated at creation, but the
     // config file is hand-editable - never let `..` or an all-dot name
     // reach the upstream URL.
-    if share.target.contains("..") || share.target.trim_matches('.').is_empty() {
+    if !crate::hls::is_stream_path(&share.target) {
         return not_found();
     }
-    let upstream = format!(
-        "{}/{}/{}",
-        cfg.mediamtx.hls_url.trim_end_matches('/'),
-        share.target,
-        file
-    );
-    if state.access.first("watch-media", &ip, &key, MEDIA_COOLDOWN).await {
-        tracing::info!(
-            target: "access",
-            "share: ip={ip} watching `{}` ({}) [{}]", share.name, short(&key), file
-        );
-    }
-    tracing::debug!("share-proxy {ip} {key}/{file} -> {upstream}");
-    let resp = match state.http.get(&upstream).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!("share-proxy fetch error: {e}");
-            return not_found();
-        }
+    let Some(resp) = crate::hls::fetch(&state, &share.target, &file, query.as_deref()).await else {
+        return not_found();
     };
-    if !resp.status().is_success() {
-        tracing::warn!("share-proxy upstream status: {}", resp.status());
-        return not_found();
+    let session = crate::hls::session_of(query.as_deref());
+    if state.viewers.seen(&share, ip, session) {
+        tracing::info!(target: "access", "share: ip={ip} watching {:?} ({})", share.name, short(&key));
     }
-    let ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let body = Body::from_stream(DropLog {
-        inner: resp.bytes_stream(),
-        tag: format!("ip={ip} share={}", short(&key)),
-        finished: false,
-    });
-    (
-        [
-            (header::CONTENT_TYPE, ct),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-        body,
-    )
-        .into_response()
+    let content_type = crate::hls::content_type(&resp);
+    crate::hls::respond(content_type, revocable(&state, &share, resp.bytes_stream()))
+}
+
+/// Who is watching through share links right now. MediaMTX cannot tell: to
+/// it, everybody is CastBuddy.
+#[derive(Default)]
+pub struct Viewers(Mutex<HashMap<(String, std::net::IpAddr), Watching>>);
+
+struct Watching {
+    ip: ClientIp,
+    share: Share,
+    since: Instant,
+    /// Player session -> last request. Several people can share an address.
+    sessions: HashMap<String, Instant>,
+}
+
+impl Viewers {
+    /// Players ask for something several times a second.
+    const GONE_AFTER: Duration = Duration::from_secs(15);
+    const MAX_SESSIONS: usize = 100;
+
+    /// A media request was answered. True = this visitor just started.
+    fn seen(&self, share: &Share, ip: ClientIp, session: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new = false;
+        let watching = map
+            .entry((share.id.clone(), visitor(ip.0)))
+            .or_insert_with(|| {
+                new = true;
+                Watching {
+                    ip,
+                    share: share.clone(),
+                    since: now,
+                    sessions: HashMap::new(),
+                }
+            });
+        if watching.sessions.len() < Self::MAX_SESSIONS || watching.sessions.contains_key(session) {
+            watching.sessions.insert(session.to_string(), now);
+        }
+        new
+    }
+
+    /// Forget (and log) everybody who left.
+    pub fn sweep(&self) {
+        let now = Instant::now();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, w| {
+            w.sessions.retain(|_, last| now.duration_since(*last) < Self::GONE_AFTER);
+            if w.sessions.is_empty() {
+                let secs = now.duration_since(w.since).saturating_sub(Self::GONE_AFTER).as_secs();
+                tracing::info!(
+                    target: "access",
+                    "share: ip={} stopped watching {:?} after {}", w.ip, w.share.name, crate::mediamtx::human_secs(secs)
+                );
+            }
+            !w.sessions.is_empty()
+        });
+    }
+
+    /// Viewers of one link.
+    pub fn of_share(&self, id: &str) -> usize {
+        self.count(|share| share.id == id)
+    }
+
+    /// Viewers of one stream, over all links to it.
+    pub fn of_stream(&self, path: &str) -> usize {
+        self.count(|share| share.target == path)
+    }
+
+    fn count(&self, wanted: impl Fn(&Share) -> bool) -> usize {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // The request for the first playlist has no session yet; it only
+        // counts while there is nothing else.
+        map.values()
+            .filter(|w| wanted(&w.share))
+            .map(|w| w.sessions.keys().filter(|s| !s.is_empty()).count().max(1))
+            .sum()
+    }
 }
 
 // ---------- file / folder downloads ----------
 
 async fn download_root(
     State(state): State<SharedState>,
-    UrlPath((key,)): UrlPath<(String,)>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(ip): Extension<ClientIp>,
+    UrlPath(key): UrlPath<String>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let ip = crate::access::client_ip(&headers, Some(addr));
-    let cfg = state.config.read().await;
-    let Some(share) = find_share(&cfg, &key) else {
-        return deny(&state, &ip, &key).await;
-    };
-    let media = PathBuf::from(&cfg.server.media_dir);
-    match share.kind.as_str() {
-        "file" => {
-            let Some(path) = resolve_within(&media, &share.target).await else {
-                return not_found();
+    match find_share(&state, &key, &["live", "file", "folder"]).await {
+        // A live share opened as /d/<key> just forwards to the watch page.
+        Some(share) if share.kind == "live" => {
+            let up = if uri.path().ends_with('/') {
+                "../.."
+            } else {
+                ".."
             };
-            if !path.is_file() {
-                return not_found();
-            }
-            tracing::info!(target: "access", "share: ip={ip} download `{}` {}", share.name, share.target);
-            serve_file(path, headers.get(header::RANGE)).await
+            redirect(&format!("{up}/watch/{key}"))
         }
-        "folder" => {
-            let Some(dir) = resolve_within(&media, &share.target).await else {
-                return not_found();
-            };
-            if !dir.is_dir() {
-                return not_found();
-            }
-            if state.access.first("listing", &ip, &key, LISTING_COOLDOWN).await {
-                tracing::info!(target: "access", "share: ip={ip} browse `{}` ({})", share.name, short(&key));
-            }
-            listing_response(&key, "", &dir, &share.name).await
+        Some(share) if share.kind == "folder" && !uri.path().ends_with('/') => {
+            redirect(&format!("{key}/"))
         }
-        // a live share linked as /d/<key> just forwards to the watch page
-        "live" => {
-            let dest = format!("/watch/{key}");
-            (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, dest)]).into_response()
-        }
-        _ => not_found(),
+        Some(share) => deliver(&state, ip, &share, "", &headers).await,
+        None => deny(&state, ip, &key),
     }
 }
 
 async fn download_rest(
     State(state): State<SharedState>,
+    Extension(ip): Extension<ClientIp>,
     UrlPath((key, rest)): UrlPath<(String, String)>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = crate::access::client_ip(&headers, Some(addr));
-    let cfg = state.config.read().await;
-    let Some(share) = find_share(&cfg, &key) else {
-        return deny(&state, &ip, &key).await;
-    };
-    if share.kind != "folder" {
-        return deny(&state, &ip, &key).await;
-    }
-    let media = PathBuf::from(&cfg.server.media_dir);
-    let rel = if share.target.is_empty() {
-        rest.clone()
-    } else {
-        format!("{}/{}", share.target.trim_end_matches('/'), rest)
-    };
-    let Some(path) = resolve_within(&media, &rel).await else {
-        return not_found();
-    };
-    if path.is_dir() {
-        if state.access.first("listing", &ip, &format!("{key}/{rel}"), LISTING_COOLDOWN).await {
-            tracing::info!(target: "access", "share: ip={ip} browse `{}` {rel}", share.name);
+    match find_share(&state, &key, &["file", "folder"]).await {
+        // /d/<key>/<name>: the same file, with a name players can work with.
+        Some(share) if share.kind == "file" => {
+            match share.target.rsplit('/').next() == Some(rest.as_str()) {
+                true => deliver(&state, ip, &share, "", &headers).await,
+                false => not_found(),
+            }
         }
-        let name = format!("{}/{}", share.name, rest);
-        return listing_response(&key, &rest, &path, &name).await;
+        Some(share) => deliver(&state, ip, &share, &rest, &headers).await,
+        None => deny(&state, ip, &key),
     }
-    if path.is_file() {
-        tracing::info!(target: "access", "share: ip={ip} download `{}` {rel}", share.name);
-        return serve_file(path, headers.get(header::RANGE)).await;
-    }
-    not_found()
 }
 
-/// Resolve `rel` under `root`, rejecting any escape (also after symlink
-/// resolution). Returns None on any failure.
-async fn resolve_within(root: &Path, rel: &str) -> Option<PathBuf> {
+/// Send the file, or list the folder, at `rest` inside the share. "" is its
+/// top; folders end in a slash, which is what the links on their page need.
+async fn deliver(
+    state: &SharedState,
+    ip: ClientIp,
+    share: &Share,
+    rest: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let (root, private) = {
+        let cfg = state.config.read().await;
+        (
+            PathBuf::from(&cfg.server.media_dir),
+            private_files(&cfg, &state.config_path),
+        )
+    };
+    let target = share.target.trim_matches('/');
+    let rel = match (target, rest.trim_end_matches('/')) {
+        ("", rest) => rest.to_string(),
+        (target, "") => target.to_string(),
+        (target, rest) => format!("{target}/{rest}"),
+    };
+    // Disk access can take a while (sleeping drives, network shares); keep it
+    // off the threads that serve everybody else.
+    enum Found {
+        File(PathBuf),
+        Folder(Vec<Entry>),
+    }
+    let wanted = rel.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let path = resolve(&root, &wanted, &private)?;
+        Some(if path.is_dir() {
+            Found::Folder(list(&root, &wanted, &path, &private)?)
+        } else {
+            Found::File(path)
+        })
+    })
+    .await;
+
+    let first = |kind| {
+        state
+            .access
+            .first(kind, ip, &format!("{}/{rel}", share.id), FILE_COOLDOWN)
+    };
+    match found {
+        Ok(Some(Found::Folder(_))) if !rest.is_empty() && !rest.ends_with('/') => {
+            redirect(&format!("{}/", rest.rsplit('/').next().unwrap_or_default()))
+        }
+        Ok(Some(Found::Folder(entries))) if share.kind == "folder" => {
+            if first("listing") {
+                tracing::info!(target: "access", "share: ip={ip} browse {:?} {rel:?}", share.name);
+            }
+            listing_page(share, rest, &entries)
+        }
+        Ok(Some(Found::File(path))) => {
+            // Players fetch one file in many pieces; one line is enough.
+            if first("download") {
+                tracing::info!(target: "access", "share: ip={ip} download {:?} {rel:?}", share.name);
+            }
+            serve_file(state, share, &path, headers).await
+        }
+        _ => not_found(),
+    }
+}
+
+/// CastBuddy's own files. They hold keys, password hashes and visitor
+/// addresses and stay here even if the folder they are in is shared.
+pub fn private_files(cfg: &Config, config_path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![
+        config_path.to_path_buf(),
+        crate::files::tmp_name(config_path),
+        PathBuf::from("logs"),
+    ];
+    let generated = Path::new(&cfg.mediamtx.config_path);
+    files.extend([generated.to_path_buf(), crate::files::tmp_name(generated)]);
+    if !cfg.mediamtx.tls_key.trim().is_empty() {
+        files.push(cfg.mediamtx.tls_key.trim().into());
+    }
+    // Created by MediaMTX versions that ran with MoQ enabled.
+    files.push("auto.key".into());
+    files
+}
+
+/// Something that is equal for two names of the same file, whatever links or
+/// upper/lower case they use.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> Option<String> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_lowercase())
+}
+
+/// Resolve `rel` under `root`. None = does not exist, leads outside `root`
+/// (also through a symlink), is hidden, or is one of the `private` files.
+pub fn resolve(root: &Path, rel: &str, private: &[PathBuf]) -> Option<PathBuf> {
+    // `\` and `:` are separators and drive letters / streams on Windows, but
+    // part of ordinary names elsewhere.
+    let special = |c: &str| cfg!(windows) && c.contains(['\\', ':']);
     if !rel.is_empty()
         && rel
             .split('/')
-            .any(|c| c.is_empty() || c == "." || c == ".." || c.contains('\\') || c.contains(':'))
+            .any(|c| c.is_empty() || c.starts_with('.') || special(c))
     {
         return None;
     }
-    let canon_root = tokio::fs::canonicalize(root).await.ok()?;
-    let joined = if rel.is_empty() {
-        canon_root.clone()
-    } else {
-        root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
-    };
-    let canon = tokio::fs::canonicalize(joined).await.ok()?;
-    if canon.starts_with(&canon_root) {
-        Some(canon)
-    } else {
-        None
+    let root = std::fs::canonicalize(root).ok()?;
+    let path =
+        std::fs::canonicalize(root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))).ok()?;
+    if !path.starts_with(&root) {
+        return None;
     }
+    // Backups and copies of the config are as secret as the original.
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    if name.starts_with("castbuddy") && name.contains(".toml") {
+        return None;
+    }
+    let private: Vec<_> = private.iter().filter_map(|p| file_id(p)).collect();
+    let is_private = path
+        .ancestors()
+        .filter_map(file_id)
+        .any(|id| private.contains(&id));
+    (!is_private).then_some(path)
 }
 
-async fn listing_response(key: &str, rel: &str, dir: &Path, title: &str) -> Response {
-    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
-        return not_found();
-    };
-    let mut items: Vec<(String, bool, u64)> = Vec::new();
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let name = entry.file_name().to_string_lossy().to_string();
-        // Same rule as the dashboard's file browser: hidden files (.DS_Store
-        // and friends) are not part of the share's presentation.
-        if name.starts_with('.') {
-            continue;
-        }
-        let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
-        let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-        items.push((name, is_dir, size));
-    }
-    items.sort_by_key(|a| a.0.to_lowercase());
+struct Entry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
 
+/// Folder content, limited to what `resolve` would hand out.
+fn list(root: &Path, rel: &str, dir: &Path, private: &[PathBuf]) -> Option<Vec<Entry>> {
+    let mut entries: Vec<Entry> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let path = resolve(
+                root,
+                format!("{rel}/{name}").trim_start_matches('/'),
+                private,
+            )?;
+            let meta = std::fs::metadata(path).ok()?;
+            Some(Entry {
+                name,
+                is_dir: meta.is_dir(),
+                size: meta.len(),
+            })
+        })
+        .collect();
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    Some(entries)
+}
+
+/// `rest` = where in the share we are; "" is its top.
+fn listing_page(share: &Share, rest: &str, entries: &[Entry]) -> Response {
     let mut rows = String::new();
-    if !rel.is_empty() {
-        let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        let href = if parent.is_empty() {
-            format!("/d/{key}")
-        } else {
-            format!("/d/{key}/{}", percent_encode_path(parent))
-        };
-        rows.push_str(&format!(
-            "<li><a href=\"{href}\">../</a></li>\n"
-        ));
+    if !rest.is_empty() {
+        rows += "<li><a href=\"../\">../</a></li>\n";
     }
-    for (name, is_dir, size) in &items {
-        let full_rel = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
+    for e in entries {
+        // The "./" keeps a name like "a:b" from being read as a protocol.
+        let (href, name) = (
+            format!("./{}", percent_encode(&e.name)),
+            html_escape(&e.name),
+        );
+        rows += &match e.is_dir {
+            true => format!("<li><a href=\"{href}/\">{name}/</a></li>\n"),
+            false => format!(
+                "<li><a href=\"{href}\">{name}</a><span>{}</span></li>\n",
+                format_size(e.size)
+            ),
         };
-        let href = format!("/d/{key}/{}", percent_encode_path(&full_rel));
-        let label = if *is_dir {
-            format!("{}/", html_escape(name))
-        } else {
-            html_escape(name)
-        };
-        let meta = if *is_dir {
-            String::new()
-        } else {
-            format!("<span class=\"m\">{}</span>", format_size(*size))
-        };
-        rows.push_str(&format!("<li><a href=\"{href}\">{label}</a>{meta}</li>\n"));
     }
-    if items.is_empty() {
-        rows.push_str("<li class=\"m\">(empty folder)</li>\n");
+    if entries.is_empty() {
+        rows += "<li><span>(empty folder)</span></li>\n";
     }
-
-    let title = html_escape(title);
+    let title = html_escape(format!("{}/{rest}", share.name).trim_end_matches('/'));
     let page = format!(
         r#"<!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} - CastBuddy</title>
 <style>
-  body {{ margin: 0; background: #0b0d10; color: #e6e9ee; font-family: system-ui, sans-serif; padding: 24px; }}
-  h1 {{ font-size: 18px; font-weight: 600; }}
-  ul {{ list-style: none; padding: 0; max-width: 720px; }}
-  li {{ padding: 8px 10px; border-bottom: 1px solid #1c2128; display: flex; justify-content: space-between; gap: 12px; }}
-  a {{ color: #7cc7ff; text-decoration: none; word-break: break-all; }}
+  body {{ margin: 0 auto; max-width: 760px; padding: 24px; background: #0b0d10; color: #e6e9ee; font-family: system-ui, sans-serif; }}
+  h1 {{ font-size: 18px; font-weight: 600; word-break: break-word; }}
+  ul {{ list-style: none; padding: 0; }}
+  li {{ padding: 10px; border-bottom: 1px solid #1c2128; display: flex; justify-content: space-between; gap: 12px; }}
+  a {{ color: #7cc7ff; text-decoration: none; word-break: break-word; }}
   a:hover {{ text-decoration: underline; }}
-  .m {{ color: #7d8590; font-size: 12px; white-space: nowrap; }}
+  span {{ color: #8b949e; font-size: 12px; white-space: nowrap; }}
 </style>
 </head>
 <body>
 <h1>{title}</h1>
 <ul>
-{rows}
-</ul>
+{rows}</ul>
 </body>
 </html>
 "#
     );
-    Html(page).into_response()
+    // No scripts at all; the inline style is ours.
+    const CSP: &str =
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; \
+                       frame-ancestors 'none'";
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+        ],
+        Html(page),
+    )
+        .into_response()
 }
 
-/// Serve a file with `Accept-Ranges` and single-range support.
-async fn serve_file(path: PathBuf, range: Option<&header::HeaderValue>) -> Response {
-    let Ok(meta) = tokio::fs::metadata(&path).await else {
+/// Send a file, in whole or the part that was asked for. Interrupted
+/// downloads can be resumed as long as the file stays the same.
+async fn serve_file(
+    state: &SharedState,
+    share: &Share,
+    path: &Path,
+    headers: &HeaderMap,
+) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return not_found();
+    };
+    let Ok(meta) = file.metadata().await else {
         return not_found();
     };
     let len = meta.len();
-    let ct = content_type_for(&path).to_string();
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(_) => return not_found(),
-    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let etag = format!("\"{:x}-{len:x}\"", modified.unwrap_or_default().as_nanos());
+    let asked = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
 
-    let range = range
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_range);
-
-    match range {
-        None => {
-            let body = Body::from_stream(ReaderStream::new(file));
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, ct),
-                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                    (header::CONTENT_LENGTH, len.to_string()),
-                ],
-                body,
-            )
-                .into_response()
-        }
-        Some((start, end)) => {
-            if start >= len {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_RANGE, format!("bytes */{len}"))],
-                )
-                    .into_response();
-            }
-            let end = end.min(len - 1);
-            let blen = end - start + 1;
-            if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                return not_found();
-            }
-            let body = Body::from_stream(ReaderStream::new(file.take(blen)));
-            (
-                StatusCode::PARTIAL_CONTENT,
-                [
-                    (header::CONTENT_TYPE, ct),
-                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                    (header::CONTENT_LENGTH, blen.to_string()),
-                    (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
-                ],
-                body,
-            )
-                .into_response()
-        }
-    }
-}
-
-/// Parse a single-range `bytes=start-end` or `bytes=start-` header.
-fn parse_range(s: &str) -> Option<(u64, u64)> {
-    let s = s.trim().strip_prefix("bytes=")?;
-    if s.contains(',') {
-        return None; // multi-range: not supported, fall back to full body
-    }
-    let (a, b) = s.split_once('-')?;
-    let start: u64 = a.parse().ok()?;
-    let end = if b.is_empty() {
-        u64::MAX
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let content_type = content_type_for(path);
+    // Media plays in the browser; anything else is saved. Either way it gets
+    // its real name instead of the key in the URL.
+    let how = if content_type == "application/octet-stream" {
+        "attachment"
     } else {
-        b.parse().ok()?
+        "inline"
     };
-    if end < start {
-        return None;
+    let common = [
+        (header::ETAG, etag.clone()),
+        // May be stored, but only used after asking whether the link is
+        // still valid.
+        (header::CACHE_CONTROL, "private, no-cache".to_string()),
+        (header::ACCEPT_RANGES, "bytes".to_string()),
+        (header::CONTENT_TYPE, content_type.to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("{how}; filename*=UTF-8''{}", percent_encode(&name)),
+        ),
+    ];
+
+    if asked(header::IF_NONE_MATCH).is_some_and(|tags| tags.split(',').any(|t| t.trim() == etag)) {
+        return (StatusCode::NOT_MODIFIED, common).into_response();
     }
-    Some((start, end))
+    // A part only makes sense if it belongs to the version the client has.
+    let same_file = asked(header::IF_RANGE).is_none_or(|tag| tag == etag);
+    let range = asked(header::RANGE)
+        .filter(|_| same_file)
+        .map_or(Span::All, |r| parse_range(r, len));
+    let (status, start, count) = match range {
+        Span::All => (StatusCode::OK, 0, len),
+        Span::Part(start, end) => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        Span::Unsatisfiable => {
+            let range = [(header::CONTENT_RANGE, format!("bytes */{len}"))];
+            return (StatusCode::RANGE_NOT_SATISFIABLE, range).into_response();
+        }
+    };
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return not_found();
+    }
+    let body = revocable(
+        state,
+        share,
+        ReaderStream::with_capacity(file.take(count), 64 * 1024),
+    );
+    let mut resp = (
+        status,
+        common,
+        [(header::CONTENT_LENGTH, count.to_string())],
+        body,
+    )
+        .into_response();
+    if status == StatusCode::PARTIAL_CONTENT {
+        let range = format!("bytes {start}-{}/{len}", start + count - 1);
+        resp.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::try_from(range).expect("ASCII"),
+        );
+    }
+    resp
 }
 
+/// The part of a file a `Range` header asks for; both ends inclusive.
+#[derive(Debug, PartialEq)]
+enum Span {
+    All,
+    Part(u64, u64),
+    Unsatisfiable,
+}
+
+/// `bytes=start-end`, `bytes=start-` or `bytes=-last`. Anything else
+/// (several ranges, nonsense) gets the whole file, as the standard allows.
+fn parse_range(header: &str, len: u64) -> Span {
+    let Some((from, to)) = header
+        .trim()
+        .strip_prefix("bytes=")
+        .and_then(|r| r.split_once('-'))
+    else {
+        return Span::All;
+    };
+    match (from.parse::<u64>(), to.parse::<u64>()) {
+        (Ok(from), Ok(to)) if from > to => Span::All,
+        (Ok(from), Ok(to)) if from < len => Span::Part(from, to.min(len - 1)),
+        (Ok(from), Err(_)) if to.is_empty() && from < len => Span::Part(from, len - 1),
+        (Err(_), Ok(last)) if from.is_empty() && last > 0 && len > 0 => {
+            Span::Part(len.saturating_sub(last), len - 1)
+        }
+        (Ok(_), Ok(_)) => Span::Unsatisfiable,
+        (Ok(_), Err(_)) if to.is_empty() => Span::Unsatisfiable,
+        (Err(_), Ok(_)) if from.is_empty() => Span::Unsatisfiable,
+        _ => Span::All,
+    }
+}
+
+/// Only types a browser cannot be tricked into running. Everything else
+/// (HTML and SVG included) is offered as a download.
 fn content_type_for(path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -602,32 +840,27 @@ fn content_type_for(path: &Path) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "mp4" | "m4v" | "mov" => "video/mp4",
+        "mp4" | "m4v" | "mov" | "gifv" => "video/mp4",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
         "ts" => "video/mp2t",
         "avi" => "video/x-msvideo",
+        "mpg" | "mpeg" => "video/mpeg",
+        "ogv" => "video/ogg",
+        "m3u8" => "application/vnd.apple.mpegurl",
         "mp3" => "audio/mpeg",
-        "m4a" | "aac" => "audio/mp4",
-        "ogg" | "ogv" => "application/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "opus" => "audio/ogg",
         "wav" => "audio/wav",
         "flac" => "audio/flac",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        "gifv" => "video/mp4",
+        "txt" | "srt" | "vtt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
-}
-
-/// File names MediaMTX emits for HLS segments/init files.
-fn is_safe_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~'))
-        && s != "."
-        && s != ".."
 }
 
 fn percent_encode(s: &str) -> String {
@@ -641,11 +874,6 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
-}
-
-/// Encode each path segment, keeping `/` separators intact.
-fn percent_encode_path(s: &str) -> String {
-    s.split('/').map(percent_encode).collect::<Vec<_>>().join("/")
 }
 
 fn html_escape(s: &str) -> String {
@@ -677,20 +905,213 @@ mod tests {
 
     #[test]
     fn range_parsing() {
-        assert_eq!(parse_range("bytes=0-99"), Some((0, 99)));
-        assert_eq!(parse_range("bytes=100-"), Some((100, u64::MAX)));
-        assert_eq!(parse_range("bytes=5-3"), None);
-        assert_eq!(parse_range("bytes=0-99,200-299"), None);
-        assert_eq!(parse_range("items=0-1"), None);
+        assert_eq!(parse_range("bytes=0-99", 1000), Span::Part(0, 99));
+        assert_eq!(parse_range("bytes=100-", 1000), Span::Part(100, 999));
+        assert_eq!(parse_range("bytes=900-5000", 1000), Span::Part(900, 999));
+        assert_eq!(parse_range("bytes=-500", 1000), Span::Part(500, 999));
+        assert_eq!(parse_range("bytes=-5000", 1000), Span::Part(0, 999));
+        for bad in ["bytes=1000-", "bytes=1000-1001", "bytes=-0"] {
+            assert_eq!(parse_range(bad, 1000), Span::Unsatisfiable, "{bad}");
+        }
+        assert_eq!(parse_range("bytes=0-", 0), Span::Unsatisfiable);
+        for ignored in [
+            "bytes=5-3",
+            "bytes=0-99,200-299",
+            "items=0-1",
+            "bytes=-",
+            "bytes=a-b",
+            "bytes=1-x",
+        ] {
+            assert_eq!(parse_range(ignored, 1000), Span::All, "{ignored}");
+        }
     }
 
     #[test]
-    fn safe_names_and_encoding() {
-        assert!(is_safe_name("stream_0.m4s"));
-        assert!(!is_safe_name("../x"));
-        assert!(!is_safe_name("a/b"));
+    fn url_and_html_encoding() {
         assert_eq!(percent_encode("a b"), "a%20b");
-        assert_eq!(percent_encode_path("a b/c d.mp4"), "a%20b/c%20d.mp4");
+        assert_eq!(
+            redirect("../a b/\u{e4}").headers()[header::LOCATION],
+            "../a%20b/%C3%A4"
+        );
         assert_eq!(html_escape("<b>&'"), "&lt;b&gt;&amp;&#39;");
+    }
+
+    #[test]
+    fn visitor_input_cannot_forge_or_break_log_lines() {
+        assert_eq!(short("K7WQ2M8XABCDEFGH"), "K7WQ2M8X...");
+        assert_eq!(short("abc"), "abc");
+        // Used to panic: the 8th byte is in the middle of a character.
+        assert_eq!(short("aaaaaaa\u{e9}xx"), "aaaaaaa?...");
+        assert_eq!(short("\nINFO fake"), "?INFO?fa...");
+    }
+
+    #[test]
+    fn the_watch_page_loads_nothing_from_elsewhere() {
+        assert!(
+            !WATCH_PAGE.contains("{{watch") && !WATCH_PAGE.contains("{{hls"),
+            "{}",
+            *WATCH_PAGE
+        );
+        assert!(
+            !WATCH_PAGE.contains("://"),
+            "third-party resource in the watch page"
+        );
+        assert_eq!(
+            WATCH_PAGE.matches("\"_assets/").count(),
+            3,
+            "relative, for proxies with a path of their own"
+        );
+        // Inline code would be blocked by the page's own policy.
+        assert!(!WATCH_PAGE.contains("<style") && !WATCH_PAGE.contains("<script>"));
+    }
+
+    fn library(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("castbuddy-share-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["media/party", "logs", ".git"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in [
+            "castbuddy.toml",
+            "Castbuddy.toml.bak",
+            "mediamtx.generated.yml",
+            "key.pem",
+            "logs/castbuddy.log",
+            ".git/config",
+            ".env",
+            "movie.mp4",
+            "media/party/night.mp4",
+        ] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn own_files_are_never_handed_out() {
+        let dir = library("private");
+        let mut cfg = Config::default();
+        cfg.mediamtx.config_path = dir.join("mediamtx.generated.yml").to_string_lossy().into();
+        cfg.mediamtx.tls_key = dir.join("key.pem").to_string_lossy().into();
+        let mut private = private_files(&cfg, &dir.join("castbuddy.toml"));
+        private.push(dir.join("logs")); // relative to the working directory in real life
+        for ok in ["", "movie.mp4", "media", "media/party/night.mp4"] {
+            assert!(resolve(&dir, ok, &private).is_some(), "{ok:?}");
+        }
+        for secret in [
+            "castbuddy.toml",
+            "Castbuddy.toml.bak",
+            "mediamtx.generated.yml",
+            "key.pem",
+            "logs",
+            "logs/castbuddy.log",
+            ".git/config",
+            ".env",
+            "media/../castbuddy.toml",
+            "media//party",
+            "..",
+            "/etc/passwd",
+            "media\\party",
+            "C:/x",
+            "nope.mp4",
+        ] {
+            assert!(
+                resolve(&dir, secret, &private).is_none(),
+                "{secret:?} must not be served"
+            );
+        }
+        let names: Vec<String> = list(&dir, "", &dir, &private)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["media", "movie.mp4"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_lead_outside() {
+        let dir = library("links");
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("media/out")).unwrap();
+        std::os::unix::fs::symlink(dir.join("castbuddy.toml"), dir.join("media/harmless.txt"))
+            .unwrap();
+        std::fs::hard_link(dir.join("key.pem"), dir.join("media/hard.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("movie.mp4"), dir.join("media/fine.mp4")).unwrap();
+        let private = [dir.join("castbuddy.toml"), dir.join("key.pem")];
+        for bad in ["media/out", "media/harmless.txt", "media/hard.txt"] {
+            assert!(resolve(&dir, bad, &private).is_none(), "{bad}");
+        }
+        assert!(resolve(&dir, "media/fine.mp4", &private).is_some());
+        let names: Vec<String> = list(&dir, "media", &dir.join("media"), &private)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["party", "fine.mp4"],
+            "only what can be opened is listed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn viewers_are_counted_per_session_and_address() {
+        let viewers = Viewers::default();
+        let share = |id: &str| Share {
+            id: id.into(),
+            name: "n".into(),
+            kind: "live".into(),
+            target: "ingest".into(),
+            expires: 0,
+            created: 0,
+        };
+        let ip = |s: &str| ClientIp(s.parse().unwrap());
+        assert!(
+            viewers.seen(&share("A"), ip("192.0.2.1"), ""),
+            "first request starts a visit"
+        );
+        assert_eq!(viewers.of_share("A"), 1);
+        assert!(!viewers.seen(&share("A"), ip("192.0.2.1"), "s1"));
+        assert_eq!(viewers.of_share("A"), 1);
+        viewers.seen(&share("A"), ip("192.0.2.1"), "s2"); // same household
+        viewers.seen(&share("B"), ip("192.0.2.9"), "s3");
+        assert_eq!(
+            (
+                viewers.of_share("A"),
+                viewers.of_share("B"),
+                viewers.of_stream("ingest")
+            ),
+            (2, 1, 3)
+        );
+        viewers.sweep();
+        assert_eq!(viewers.of_stream("ingest"), 3, "nobody left yet");
+    }
+
+    #[test]
+    fn revoking_a_link_ends_what_it_started() {
+        let open = OpenShares::default();
+        let mut cfg = Config::default();
+        for id in ["KEEP", "GONE"] {
+            cfg.shares.push(Share {
+                id: id.into(),
+                name: "n".into(),
+                kind: "file".into(),
+                target: "x".into(),
+                expires: 0,
+                created: 0,
+            });
+        }
+        open.follow(&cfg);
+        let (kept, revoked) = (open.token("KEEP").unwrap(), open.token("GONE").unwrap());
+        cfg.shares.pop();
+        open.follow(&cfg);
+        assert!(revoked.is_cancelled() && !kept.is_cancelled());
+        assert!(
+            open.token("GONE").is_none(),
+            "too late for a request that was still being worked on"
+        );
     }
 }
