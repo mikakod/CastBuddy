@@ -1,5 +1,6 @@
 # Build-context hygiene: never bake host state or secrets into the image.
 .git
+.github/
 gitmodded/
 target/
 web/node_modules/
@@ -11,5 +12,9 @@ castbuddy.toml
 mediamtx.generated.yml
 *.log
 *.tmp
+*.key
+*.pem
+*.crt
+.env
 .vscode/
 .idea/

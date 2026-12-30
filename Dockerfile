@@ -11,7 +11,7 @@
 # deploy/docker-compose.yml wraps this with the hardened defaults.
 
 ### web dashboard ---------------------------------------------------------
-FROM node:22-bookworm-slim AS web
+FROM node:24-bookworm-slim AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -21,12 +21,16 @@ RUN npm run build
 ### rust daemon -----------------------------------------------------------
 FROM rust:1-bookworm AS rust
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+# The example config is compiled in: it becomes castbuddy.toml on first start.
+COPY Cargo.toml Cargo.lock castbuddy.example.toml ./
 COPY crates/ crates/
-RUN cargo build --release -p castbuddy
+RUN cargo build --release --locked -p castbuddy
 
 ### runtime ---------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
+LABEL org.opencontainers.image.title="CastBuddy" \
+      org.opencontainers.image.source="https://github.com/mikakod/CastBuddy" \
+      org.opencontainers.image.licenses="MIT"
 ARG TARGETARCH
 ARG MEDIAMTX_VERSION=v1.21.2
 

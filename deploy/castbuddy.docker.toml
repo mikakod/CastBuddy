@@ -12,6 +12,9 @@ web_dist = "/app/web/dist"
 media_dir = "/media"
 public_bind = "0.0.0.0" # container-internal; compose publishes 49989
 public_port = 49989
+# Behind a reverse proxy (Caddy, Tailscale Serve): publish 49989 on 127.0.0.1
+# only and uncomment this. Otherwise all visitors look like one:
+# trusted-proxies = ["172.16.0.0/12"]
 
 [mediamtx]
 mode = "managed"
@@ -21,8 +24,11 @@ webrtc_url = "http://127.0.0.1:8889"
 hls_url = "http://127.0.0.1:8888"
 binary = "/usr/local/bin/mediamtx"
 config_path = "/data/mediamtx.generated.yml"
+# OBS on the host: set this to "0.0.0.0" and publish port 1935 in compose.
 rtmp_bind = "127.0.0.1"
 hls_bind = "127.0.0.1"
 webrtc_bind = "127.0.0.1"
-# For remote publishers: publish 1936 in compose, mount your certs and
-# set tls_cert/tls_key + rtmps_bind = "0.0.0.0" + strict = true here.
+# Guests over the internet: publish 1936 and mount your certificate in compose.
+# tls_cert = "/certs/fullchain.pem"
+# tls_key = "/certs/privkey.pem"
+# rtmps_bind = "0.0.0.0"

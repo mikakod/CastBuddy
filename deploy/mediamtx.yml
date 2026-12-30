@@ -1,48 +1,58 @@
-# LEGACY / external-mode reference - in the default "managed" setup CastBuddy
-# generates its own config (mediamtx.generated.yml) and this file is unused.
-# Kept locked-down to match the managed posture so copying it can't reintroduce
-# the Phase-0 holes: unused protocols off, no wildcard publishing, no
-# unauthenticated read, API on loopback, no ports published in compose.
+# Example for mode = "external": a MediaMTX that you start yourself, on the
+# same computer as CastBuddy. You do not need it for the default "managed"
+# mode, where CastBuddy writes its own file (mediamtx.generated.yml).
+#
+#   mediamtx deploy/mediamtx.yml
+#
+# and in castbuddy.toml:
+#
+#   [mediamtx]
+#   mode = "external"
+#   api_url = "http://castbuddy:CHANGE-ME@127.0.0.1:9997"
+#
+# Made for MediaMTX v1.21.2. Whatever CastBuddy does not use is off, and
+# nothing can be reached from other devices.
 logLevel: info
 
-api: yes
+# This API can run commands on your computer, hence the password: replace
+# CHANGE-ME here (authInternalUsers, below) and in api_url.
+api: true
 apiAddress: 127.0.0.1:9997
 
-# MediaMTX enables RTSP and SRT by default - explicitly off.
-rtsp: no
-rtsps: no
-srt: no
-rist: no
-playback: no
+rtmp: true
+rtmpAddress: 127.0.0.1:1935
+hls: true
+hlsAddress: 127.0.0.1:8888
+webrtc: true
+webrtcAddress: 127.0.0.1:8889
+webrtcLocalUDPAddress: 127.0.0.1:8189
 
-# Container-internal binds; docker-compose publishes no ports for this service.
-rtmp: yes
-rtmpAddress: :1935
-hls: yes
-hlsAddress: :8888
-webrtc: yes
-webrtcAddress: :8889
+# MediaMTX turns RTSP, SRT and MoQ on by default, for every device around.
+rtsp: false
+srt: false
+moq: false
 
+# No website may read the streams. The default is "every website".
+apiAllowOrigins: []
+hlsAllowOrigins: []
+webrtcAllowOrigins: []
+
+# CastBuddy adds the stream keys that you create in the dashboard to this
+# list, through the API.
 authInternalUsers:
-  # Loopback only (= the castbuddy container on the compose network):
-  # publish to ingest/player, read, API.
+  - user: castbuddy
+    pass: CHANGE-ME
+    permissions:
+      - action: api
   - user: any
     pass:
-    ips: ["127.0.0.1"]
+    ips: ["127.0.0.1", "::1"]
     permissions:
       - action: publish
-        path: "ingest"
+        path: ingest
       - action: publish
-        path: "player"
+        path: player
       - action: read
-      - action: playback
-      - action: api
-  # Everyone else, any address: nothing. Streams are watched through the
-  # castbuddy share server, which proxies loopback HLS - never expose :8888.
-  - user: any
-    pass:
-    ips: []
-    permissions: []
 
 paths:
   all_others:
