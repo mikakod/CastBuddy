@@ -335,15 +335,53 @@ impl MediaMtxConfig {
         self.tls_enabled() && !is_loopback(self.rtmps_bind())
     }
 
-    /// Cleartext ingest URL for software running on this machine: the OBS/VLC
-    /// hints, the player and the relays. When RTMPS is exposed the cleartext
-    /// port is loopback-only, so that is the address that always works here.
-    pub fn local_ingest_url(&self) -> String {
-        if self.mode == MediaMtxMode::Managed && self.rtmps_public() {
-            format!("rtmp://127.0.0.1:{}", self.rtmp_port())
+    /// Where cleartext RTMP listens in managed mode: on this machine only as
+    /// soon as others can come in through RTMPS.
+    pub fn plain_rtmp_bind(&self) -> &str {
+        if self.rtmps_public() {
+            "127.0.0.1"
         } else {
-            self.rtmp_url.trim().trim_end_matches('/').to_string()
+            &self.rtmp_bind
         }
+    }
+
+    /// Cleartext ingest URL for software running on this machine: the OBS/VLC
+    /// hints, the player and the relays.
+    pub fn local_ingest_url(&self) -> String {
+        self.local_url("rtmp", &self.rtmp_url, self.plain_rtmp_bind(), 1935)
+    }
+
+    pub fn local_hls_url(&self) -> String {
+        self.local_url("http", &self.hls_url, &self.hls_bind, 8888)
+    }
+
+    pub fn local_webrtc_url(&self) -> String {
+        self.local_url("http", &self.webrtc_url, &self.webrtc_bind, 8889)
+    }
+
+    /// The URL under which this machine reaches one of MediaMTX's listeners.
+    /// In managed mode the bind address decides: a listener on 192.168.1.5
+    /// does not answer on 127.0.0.1.
+    fn local_url(&self, scheme: &str, url: &str, bind: &str, default_port: u16) -> String {
+        if self.mode == MediaMtxMode::External {
+            return url.trim().trim_end_matches('/').to_string();
+        }
+        let host = match bind.trim().trim_matches(['[', ']']) {
+            "0.0.0.0" | "::" => "127.0.0.1",
+            host => host,
+        };
+        let port = host_port(url, default_port).1;
+        format!("{scheme}://{}", join_host_port(host, port))
+    }
+
+    /// Addresses of this machine that MediaMTX is bound to. What CastBuddy
+    /// itself connects from is then one of them instead of 127.0.0.1.
+    pub fn own_addresses(&self) -> std::collections::BTreeSet<IpAddr> {
+        [self.plain_rtmp_bind(), &self.hls_bind, &self.webrtc_bind]
+            .iter()
+            .filter_map(|bind| bind.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            .collect()
     }
 
     /// The listener stream keys are meant for: RTMPS if there is one.
@@ -683,7 +721,11 @@ impl Config {
         }
         // `[[list]]` headers start from the top level wherever they are, so
         // the end of the file is always the right place for them.
-        let merged = format!("{}\n\n{lists}", file.to_string().trim_end());
+        let mut merged = format!("{}\n\n{lists}", file.to_string().trim_end());
+        if text.contains("\r\n") {
+            // Written on Windows: keep its line endings as well.
+            merged = merged.replace('\n', "\r\n");
+        }
         // Should the two ever disagree, the config wins over the comments.
         match Self::parse(&merged).and_then(|c| c.to_text()) {
             Ok(again) if again == self.to_text()? => Ok(merged),
@@ -858,10 +900,43 @@ mod tests {
             "rtmps://stream.example.com:1936"
         );
         // Exposed RTMPS pins the cleartext port to loopback.
-        mt.rtmp_url = "rtmp://192.168.1.2:2935".into();
+        mt.rtmp_bind = "192.168.1.2".into();
+        mt.rtmps_bind = "127.0.0.1".into();
         assert_eq!(mt.local_ingest_url(), "rtmp://192.168.1.2:2935");
         mt.rtmps_bind = "0.0.0.0".into();
         assert_eq!(mt.local_ingest_url(), "rtmp://127.0.0.1:2935");
+    }
+
+    #[test]
+    fn this_machine_uses_the_address_mediamtx_listens_on() {
+        let mt = |toml: &str| {
+            Config::parse(&format!("[mediamtx]\n{toml}"))
+                .unwrap()
+                .mediamtx
+        };
+        for (bind, host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "127.0.0.1"),
+            ("", "127.0.0.1"),
+            ("::1", "[::1]"),
+            ("100.101.1.2", "100.101.1.2"),
+        ] {
+            let mt = mt(&format!(
+                "hls_url = \"http://127.0.0.1:18888/\"\nrtmp_bind = {bind:?}\nhls_bind = {bind:?}\nwebrtc_bind = {bind:?}"
+            ));
+            assert_eq!(mt.local_ingest_url(), format!("rtmp://{host}:1935"));
+            assert_eq!(mt.local_hls_url(), format!("http://{host}:18888"));
+            assert_eq!(mt.local_webrtc_url(), format!("http://{host}:8889"));
+            let own: Vec<String> = mt.own_addresses().iter().map(IpAddr::to_string).collect();
+            assert_eq!(
+                own.first().is_some_and(|ip| ip == bind),
+                bind.starts_with("100")
+            );
+        }
+        // Somebody else's MediaMTX is where the URL says.
+        let external = mt("mode = \"external\"\nhls_url = \"https://mtx:8888/\"");
+        assert_eq!(external.local_hls_url(), "https://mtx:8888");
     }
 
     #[test]
@@ -896,12 +971,24 @@ mod tests {
             expires: 0,
             created: 1,
         });
-        let once = cfg.merged_into(EXAMPLE).unwrap();
-        assert!(
-            once.starts_with(EXAMPLE.trim_end()),
-            "comments and settings are untouched"
-        );
-        assert_eq!(Config::parse(&once).unwrap().shares[0].name, "a \"b\" # c");
+        let unix = EXAMPLE.replace("\r\n", "\n");
+        for example in [unix.replace('\n', "\r\n"), unix] {
+            let once = cfg.merged_into(&example).unwrap();
+            assert!(
+                once.starts_with(example.trim_end()),
+                "comments and settings are untouched"
+            );
+            assert_eq!(
+                once.matches('\n').count() - once.matches("\r\n").count(),
+                if example.contains('\r') {
+                    0
+                } else {
+                    once.lines().count()
+                },
+                "line endings are not mixed"
+            );
+            assert_eq!(Config::parse(&once).unwrap().shares[0].name, "a \"b\" # c");
+        }
 
         // Settings below the lists, other spellings, yes/no: all survive.
         let by_hand = "# mine\n[[shares]]\nid = \"old\"\nname = \"o\"\nkind = \"live\"\ntarget = \"x\"\ncreated = 1\n\

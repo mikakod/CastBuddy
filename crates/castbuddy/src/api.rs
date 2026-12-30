@@ -562,14 +562,7 @@ async fn preview_whep(
     if !crate::hls::is_stream_path(&rest) {
         return Err(bad_request("invalid stream path"));
     }
-    let base = state
-        .config
-        .read()
-        .await
-        .mediamtx
-        .webrtc_url
-        .trim_end_matches('/')
-        .to_string();
+    let base = state.config.read().await.mediamtx.local_webrtc_url();
     let request = state
         .http
         .post(format!("{base}/{rest}/whep"))

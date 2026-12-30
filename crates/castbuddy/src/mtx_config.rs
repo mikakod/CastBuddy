@@ -141,6 +141,9 @@ fn usable_keys(cfg: &Config) -> impl Iterator<Item = &PublishKey> {
 /// Networks that may publish to `ingest`/`player` and watch without a key.
 fn anonymous_networks(mt: &MediaMtxConfig) -> Vec<String> {
     let mut nets: Vec<String> = LOOPBACK.map(String::from).to_vec();
+    if mt.mode == MediaMtxMode::Managed {
+        nets.extend(mt.own_addresses().iter().map(|ip| ip.to_string()));
+    }
     if !mt.trusted_networks.is_empty() {
         nets.extend(
             mt.trusted_networks
@@ -252,16 +255,10 @@ pub fn render(cfg: &Config, version: Option<Version>, api: &ApiAuth) -> String {
         set("moq", json!(false));
     }
 
-    // Cleartext RTMP leaves this machine only while RTMPS does not.
-    let plain_bind = if mt.rtmps_public() {
-        "127.0.0.1"
-    } else {
-        &mt.rtmp_bind
-    };
     set("rtmp", json!(true));
     set(
         "rtmpAddress",
-        json!(join_host_port(plain_bind, mt.rtmp_port())),
+        json!(join_host_port(mt.plain_rtmp_bind(), mt.rtmp_port())),
     );
     if mt.tls_enabled() {
         set("rtmpEncryption", json!("optional"));

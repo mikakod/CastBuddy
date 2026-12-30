@@ -29,10 +29,7 @@ pub async fn fetch(
     // Take what is needed and let go of the lock: a low-latency playlist
     // request blocks until the next part exists, and a config change must
     // never have to wait for a viewer.
-    let base = {
-        let cfg = state.config.read().await;
-        cfg.mediamtx.hls_url.trim_end_matches('/').to_string()
-    };
+    let base = state.config.read().await.mediamtx.local_hls_url();
     let url = format!("{base}/{path}/{file}{}", forwarded_query(query));
     match state.stream_http.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => Some(resp),
