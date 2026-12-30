@@ -115,6 +115,23 @@ pub fn tie_children_to_this_process() {
 #[cfg(not(windows))]
 pub fn tie_children_to_this_process() {}
 
+/// Windows: true if the window with our output was opened for this program (a
+/// double click). It closes together with it, and nobody could read the error.
+#[cfg(windows)]
+pub fn owns_console_window() -> bool {
+    let mut processes = [0; 2];
+    // SAFETY: a plain Win32 call with a buffer of the stated length.
+    let count = unsafe {
+        windows_sys::Win32::System::Console::GetConsoleProcessList(processes.as_mut_ptr(), 2)
+    };
+    count == 1
+}
+
+#[cfg(not(windows))]
+pub fn owns_console_window() -> bool {
+    false
+}
+
 /// Raise the number of files and sockets this process may have open to what
 /// the system allows (the default is 1024 on Linux and 256 on macOS, which a
 /// few dozen viewers use up). Returns the limit now in force.

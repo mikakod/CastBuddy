@@ -38,7 +38,19 @@ Usage: castbuddy [CONFIG]
 
 Docs: https://github.com/mikakod/CastBuddy";
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    let Err(e) = start() else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    eprintln!("Error: {e:?}");
+    if platform::owns_console_window() {
+        eprintln!("\nPress Enter to close this window.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    std::process::ExitCode::FAILURE
+}
+
+fn start() -> anyhow::Result<()> {
     let config_path = match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!("CastBuddy {}\n{HELP}", env!("CARGO_PKG_VERSION"));
