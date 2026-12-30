@@ -98,7 +98,10 @@ function Screen({ path }: { path: string }) {
       if (!cancelled) startHls("WebRTC cannot play this stream here, so this is HLS.");
     };
     try {
-      pc = await whepPlay(v, path);
+      pc = await whepPlay(path, (stream) => {
+        // It would cover up whatever is playing by now.
+        if (!cancelled && v.srcObject !== stream) v.srcObject = stream;
+      });
       if (cancelled) return pc.close();
       // MediaMTX hangs up on streams browsers cannot decode over WebRTC (most
       // often H.264 with B-frames); inside Docker it never connects at all.

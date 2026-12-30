@@ -29,6 +29,13 @@ export default function Player({ hasScreen }: { hasScreen: boolean }) {
     }, SEEK_DELAY_MS);
   };
 
+  /** Stop, or another file: a seek that is still waiting was meant for the old one. */
+  const change = (fn: () => Promise<unknown>) => {
+    window.clearTimeout(seekTimer.current);
+    setWanted(null);
+    return run(fn);
+  };
+
   const monitor = status?.monitor ?? false;
   const position = wanted ?? status?.time_pos ?? 0;
   const duration = status?.duration ?? null;
@@ -69,7 +76,7 @@ export default function Player({ hasScreen }: { hasScreen: boolean }) {
             >
               {status.paused ? "Resume" : "Pause"}
             </button>
-            <button type="button" className="btn btn-small btn-danger" onClick={() => run(api.playerStop)} disabled={busy}>
+            <button type="button" className="btn btn-small btn-danger" onClick={() => change(api.playerStop)} disabled={busy}>
               Stop
             </button>
           </div>
@@ -91,7 +98,7 @@ export default function Player({ hasScreen }: { hasScreen: boolean }) {
           Also play it on this computer
         </label>
       )}
-      <FileBrowser disabled={busy} onPick={(file) => run(() => api.playerPlay(file, monitor))} />
+      <FileBrowser disabled={busy} onPick={(file) => change(() => api.playerPlay(file, monitor))} />
     </section>
   );
 }

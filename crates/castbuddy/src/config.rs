@@ -29,7 +29,7 @@ pub struct Config {
     pub shares: Vec<Share>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Bind address for the dashboard/API. Keep on 127.0.0.1 unless you
     /// know what you're doing (no auth on the API yet).
@@ -128,7 +128,7 @@ where
     d.deserialize_any(BoolIsh)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaMtxConfig {
     /// "external": CastBuddy talks to an already-running MediaMTX (e.g. Docker).
     /// "managed":  CastBuddy spawns the mediamtx binary itself with a generated config.
@@ -204,7 +204,7 @@ pub enum MediaMtxMode {
     Managed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Destination {
     #[serde(default)]
     pub id: String,
@@ -218,7 +218,7 @@ pub struct Destination {
     pub enabled: bool,
     /// rtmps:// only: send even if the server cannot prove who it is. For
     /// one's own server with a self-signed certificate.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub accept_any_certificate: bool,
 }
 
@@ -237,7 +237,7 @@ impl Destination {
 /// A credential letting an external publisher (OBS, ffmpeg, ...) push to a
 /// dedicated MediaMTX path from anywhere. `key` is 256 bits of CSPRNG
 /// entropy; MediaMTX only ever sees its SHA-256 hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PublishKey {
     /// Slug; doubles as the RTMP username (shows up in mediamtx logs).
     pub id: String,
@@ -282,7 +282,7 @@ pub fn unix_now() -> u64 {
 /// An unguessable share link: a live watch page or a file/folder download,
 /// served on the public listener. The `id` is the secret URL segment -
 /// treat a link like a password.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Share {
     /// 128 bits of CSPRNG entropy, Crockford base32 - the secret URL part.
     pub id: String,
@@ -441,6 +441,32 @@ impl MediaMtxConfig {
     }
 }
 
+fn slugify(name: &str) -> String {
+    let base: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if base.is_empty() {
+        "stream".into()
+    } else {
+        base
+    }
+}
+
+/// `name`, or `name-2`, `name-3`, ... - whichever nobody uses yet.
+pub fn unique_id(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = slugify(name);
+    std::iter::once(base.clone())
+        .chain((2..).map(|n| format!("{base}-{n}")))
+        .find(|id| !taken(id))
+        .expect("endless iterator")
+}
+
 /// Host and port of one of the MediaMTX URLs. Falls back to loopback and the
 /// protocol's usual port, so a half-written URL can never bind a listener to
 /// something the operator did not type.
@@ -513,7 +539,7 @@ fn default_bind() -> String {
 fn default_port() -> u16 {
     8080
 }
-fn default_web_dist() -> String {
+pub fn default_web_dist() -> String {
     "web/dist".into()
 }
 fn default_ffmpeg() -> String {
@@ -647,7 +673,7 @@ impl Default for MediaMtxConfig {
 /// `public-url-enabled = yes` fails at the parser level. Rewrite bare
 /// yes/no/on/off values to quoted strings before parsing (the field's
 /// `deserialize_bool_ish` accepts them); leaves everything else untouched.
-fn expand_bare_bools(text: &str) -> String {
+pub fn expand_bare_bools(text: &str) -> String {
     const KEYS: [&str; 4] = [
         "public-url-enabled",
         "public_url_enabled",
@@ -696,7 +722,20 @@ const EXAMPLE: &str = include_str!("../../../castbuddy.example.toml");
 
 impl Config {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(&expand_bare_bools(text))?)
+        let mut cfg: Self = toml::from_str(&expand_bare_bools(text))?;
+        // Written by hand, an id can be missing or be there twice. It is what
+        // tells the relays apart, so two with the same one would fight.
+        let written: Vec<String> = cfg.destinations.iter().map(|d| d.id.clone()).collect();
+        let mut used = std::collections::HashSet::new();
+        for dest in &mut cfg.destinations {
+            if dest.id.trim().is_empty() || used.contains(&dest.id) {
+                dest.id = unique_id(&dest.name, |id| {
+                    used.contains(id) || written.iter().any(|w| w == id)
+                });
+            }
+            used.insert(dest.id.clone());
+        }
+        Ok(cfg)
     }
 
     /// Load the config, or create a commented one with the defaults on first
@@ -718,50 +757,34 @@ impl Config {
         }
     }
 
-    pub fn to_text(&self) -> anyhow::Result<String> {
-        toml::to_string_pretty(self).context("serializing config")
+    /// Take over what the dashboard edits from another config.
+    pub fn take_lists(&mut self, from: &Self) {
+        self.destinations = from.destinations.clone();
+        self.publish_keys = from.publish_keys.clone();
+        self.shares = from.shares.clone();
     }
 
-    /// `text` with this config's destinations, stream keys and share links -
-    /// all the dashboard ever changes. Everything else in the file stays
-    /// exactly as it was written by hand, comments included.
-    pub fn merged_into(&self, text: &str) -> anyhow::Result<String> {
-        #[derive(Serialize)]
-        struct Lists<'a> {
-            #[serde(skip_serializing_if = "<[_]>::is_empty")]
-            destinations: &'a [Destination],
-            #[serde(skip_serializing_if = "<[_]>::is_empty")]
-            publish_keys: &'a [PublishKey],
-            #[serde(skip_serializing_if = "<[_]>::is_empty")]
-            shares: &'a [Share],
+    /// What it takes for the settings in `file` to replace these.
+    pub fn waiting_for(&self, file: &Self) -> Option<&'static str> {
+        let (new, old) = (&file.mediamtx, &self.mediamtx);
+        let by_us = new.mode == old.mode && new.mode == MediaMtxMode::Managed;
+        if file.server != self.server || (new != old && !by_us) {
+            Some("castbuddy.toml was edited: restart CastBuddy to apply the new settings")
+        } else if new != old {
+            Some("castbuddy.toml was edited: click \"Restart MediaMTX\" to apply the new settings")
+        } else {
+            None
         }
-        let lists = toml::to_string_pretty(&Lists {
-            destinations: &self.destinations,
-            publish_keys: &self.publish_keys,
-            shares: &self.shares,
-        })?;
-        let mut file: toml_edit::DocumentMut = expand_bare_bools(text).parse()?;
-        for list in ["destinations", "publish_keys", "shares"] {
-            file.remove(list);
-        }
-        // `[[list]]` headers start from the top level wherever they are, so
-        // the end of the file is always the right place for them.
-        let mut merged = format!("{}\n\n{lists}", file.to_string().trim_end());
-        if text.contains("\r\n") {
-            // Written on Windows: keep its line endings as well.
-            merged = merged.replace('\n', "\r\n");
-        }
-        // Should the two ever disagree, the config wins over the comments.
-        match Self::parse(&merged).and_then(|c| c.to_text()) {
-            Ok(again) if again == self.to_text()? => Ok(merged),
-            _ => self.to_text(),
-        }
+    }
+
+    pub fn to_text(&self) -> anyhow::Result<String> {
+        toml::to_string_pretty(self).context("serializing config")
     }
 
     /// Things in the file that will not do what the operator expects. None of
     /// them is fatal; a value that makes no sense never widens access.
     pub fn problems(&self, text: &str) -> Vec<String> {
-        let mut out = unknown_settings(text);
+        let mut out = crate::config_text::unknown_settings(text);
         for (name, list) in [
             ("[server] trusted-proxies", &self.server.trusted_proxies),
             (
@@ -790,40 +813,25 @@ impl Config {
                 ));
             }
         }
-        if self.mediamtx.tls_cert.trim().is_empty() != self.mediamtx.tls_key.trim().is_empty() {
+        let mt = &self.mediamtx;
+        if mt.tls_cert.trim().is_empty() != mt.tls_key.trim().is_empty() {
             out.push("[mediamtx] RTMPS stays off: tls_cert and tls_key must both be set".into());
+        } else if !mt.tls_enabled() && !mt.rtmps_bind.trim().is_empty() {
+            out.push("[mediamtx] RTMPS stays off: rtmps_bind needs tls_cert and tls_key".into());
+        }
+        for key in self.publish_keys.iter().filter(|k| k.enabled) {
+            if let Some(why) = crate::mtx_config::key_problem(key) {
+                out.push(format!(
+                    "the stream key {:?} does not work: {why}",
+                    key.name
+                ));
+            }
         }
         if !self.server.public_url.trim().is_empty() && !self.server.public_url_enabled {
             out.push("[server] public-url is set but public-url-enabled is not true".into());
         }
         out
     }
-}
-
-/// Settings the daemon does not know, almost always a typo. Worth a warning:
-/// `stict = true` would otherwise silently leave strict mode off.
-fn unknown_settings(text: &str) -> Vec<String> {
-    let (Ok(file), Ok(known)) = (
-        expand_bare_bools(text).parse::<toml::Table>(),
-        toml::Table::try_from(Config::default()),
-    ) else {
-        return Vec::new();
-    };
-    let norm = |k: &str| k.replace('-', "_");
-    let has = |table: &toml::Table, key: &str| table.keys().any(|k| norm(k) == norm(key));
-    let mut out = Vec::new();
-    for (section, value) in &file {
-        if !has(&known, section) {
-            out.push(format!("unknown section or setting `{section}` is ignored"));
-        } else if let (Some(have), Some(toml::Value::Table(want))) =
-            (value.as_table(), known.get(section))
-        {
-            for key in have.keys().filter(|k| !has(want, k)) {
-                out.push(format!("[{section}] unknown setting `{key}` is ignored"));
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -991,64 +999,18 @@ mod tests {
     }
 
     #[test]
-    fn saving_keeps_what_was_written_by_hand() {
-        let mut cfg = Config::parse(EXAMPLE).unwrap();
-        cfg.shares.push(Share {
-            id: "K7".into(),
-            name: "a \"b\" # c".into(),
-            kind: "live".into(),
-            target: "ingest".into(),
-            expires: 0,
-            created: 1,
-        });
-        let unix = EXAMPLE.replace("\r\n", "\n");
-        for example in [unix.replace('\n', "\r\n"), unix] {
-            let once = cfg.merged_into(&example).unwrap();
-            assert!(
-                once.starts_with(example.trim_end()),
-                "comments and settings are untouched"
-            );
-            assert_eq!(
-                once.matches('\n').count() - once.matches("\r\n").count(),
-                if example.contains('\r') {
-                    0
-                } else {
-                    once.lines().count()
-                },
-                "line endings are not mixed"
-            );
-            assert_eq!(Config::parse(&once).unwrap().shares[0].name, "a \"b\" # c");
-        }
-
-        // Settings below the lists, other spellings, yes/no: all survive.
-        let by_hand = "# mine\n[[shares]]\nid = \"old\"\nname = \"o\"\nkind = \"live\"\ntarget = \"x\"\ncreated = 1\n\
-                       \n[server]\nport = 81 # not 80\npublic_url = \"a.example\"\npublic-url-enabled = yes\n";
-        let mut cfg = Config::parse(by_hand).unwrap();
-        cfg.shares.clear();
-        cfg.destinations.push(Destination {
-            id: "yt".into(),
-            name: "YT".into(),
-            url: "rtmp://a/b".into(),
-            key: "k".into(),
-            enabled: true,
-            accept_any_certificate: false,
-        });
-        let text = cfg.merged_into(by_hand).unwrap();
-        assert!(
-            text.contains("port = 81 # not 80") && text.contains("public_url = \"a.example\""),
-            "{text}"
-        );
-        let again = Config::parse(&text).unwrap();
-        assert!(again.shares.is_empty() && again.server.public_url_enabled);
-        assert_eq!(
-            (again.server.port, again.destinations[0].id.as_str()),
-            (81, "yt")
-        );
-        assert_eq!(
-            cfg.merged_into(&text).unwrap(),
-            text,
-            "saving twice changes nothing"
-        );
+    fn destinations_can_be_told_apart() {
+        let entry = |id: &str, name: &str| {
+            format!("[[destinations]]\n{id}\nname = {name:?}\nurl = \"rtmp://a/b\"\n")
+        };
+        let text = entry("id = \"yt\"", "YouTube")
+            + &entry("id = \"yt\"", "YouTube")
+            + &entry("", "My Twitch!")
+            + &entry("id = \"\"", "")
+            + &entry("id = \"youtube\"", "third");
+        let cfg = Config::parse(&text).unwrap();
+        let ids: Vec<&str> = cfg.destinations.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["yt", "youtube-2", "my-twitch", "stream", "youtube"]);
     }
 
     #[test]

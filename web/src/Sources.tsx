@@ -6,6 +6,9 @@ export default function Sources({ inContainer }: { inContainer: boolean }) {
   // Rarely changes, but does when castbuddy.toml was edited.
   const { data: sources, error } = usePoll(api.sources, 15000);
   const { data: vlc } = usePoll(api.vlcCommand, 15000);
+  // Unencrypted streams have to come from the same machine then, and that is
+  // the container.
+  const encryptedOnly = inContainer && sources?.guest_reach === "internet";
 
   return (
     <section className="card">
@@ -13,7 +16,7 @@ export default function Sources({ inContainer }: { inContainer: boolean }) {
       <h3>OBS on this computer</h3>
       <p className="hint">Settings → Stream → Service: Custom…</p>
       <ErrorText>{error}</ErrorText>
-      {sources && (
+      {sources && !encryptedOnly && (
         <>
           <CopyRow label="Server" value={sources.obs_url} />
           <CopyRow label="Stream key" value={sources.obs_key} />
@@ -29,6 +32,12 @@ export default function Sources({ inContainer }: { inContainer: boolean }) {
             </p>
           )}
         </>
+      )}
+      {encryptedOnly && (
+        <p className="hint">
+          CastBuddy runs in a container and lets guests in over the internet, so it only takes encrypted streams from
+          outside. Create a key for yourself under “Stream keys” and enter its two fields in OBS.
+        </p>
       )}
       <details>
         <summary>VLC: stream a file without hearing it yourself</summary>

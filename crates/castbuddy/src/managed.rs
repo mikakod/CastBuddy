@@ -76,6 +76,7 @@ impl AppState {
         // Wait for the old process to be gone: its ports are needed.
         if let Some(mut child) = inner.child.take() {
             let _ = child.kill().await;
+            self.nothing_is_live();
         }
         inner.wanted = true;
         inner.retry_after = FIRST_RETRY;
@@ -89,6 +90,14 @@ impl AppState {
             let _ = child.kill().await;
             tracing::info!("MediaMTX stopped");
         }
+    }
+
+    /// All streams ended together with MediaMTX.
+    fn nothing_is_live(&self) {
+        self.live.send_modify(|live| {
+            live.streams.clear();
+            live.source = None;
+        });
     }
 
     async fn launch(&self, inner: &mut Inner) -> Result<(), String> {
@@ -188,18 +197,11 @@ impl AppState {
     }
 
     async fn try_launch(&self, inner: &mut Inner) -> Result<(), String> {
-        let cfg = self.config.read().await.clone();
+        let cfg = self.config_for_mediamtx().await;
         let binary = cfg.mediamtx.binary.as_str();
         self.web_tls.save(&cfg.mediamtx)?;
         let version = self.write_mediamtx_config(&cfg).await?;
         self.mediamtx.retarget(&cfg.mediamtx);
-        for (key, why) in cfg
-            .publish_keys
-            .iter()
-            .filter_map(|k| Some((k, mtx_config::key_problem(k)?)))
-        {
-            tracing::warn!("stream key {:?} is ignored: {why}", key.name);
-        }
 
         let mut cmd = Command::new(crate::platform::program(binary));
         cmd.arg(&cfg.mediamtx.config_path)
@@ -266,6 +268,7 @@ pub async fn supervisor(state: SharedState) {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     tracing::error!("MediaMTX stopped unexpectedly ({status}), restarting it");
+                    state.nothing_is_live();
                     inner.child = None;
                     inner.retry_at = Some(Instant::now() + inner.retry_after);
                     inner.retry_after = (inner.retry_after * 2).min(MAX_RETRY);

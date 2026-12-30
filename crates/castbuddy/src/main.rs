@@ -3,6 +3,7 @@
 mod access;
 mod api;
 mod config;
+mod config_text;
 mod dashboard;
 mod fanout;
 mod files;

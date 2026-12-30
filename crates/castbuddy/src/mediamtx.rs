@@ -31,16 +31,21 @@ struct Target {
 
 impl Target {
     fn new(mt: &MediaMtxConfig, auth: Option<ApiAuth>) -> Self {
-        let scheme = if mt.api_url.trim().starts_with("https://") {
-            "https"
-        } else {
-            "http"
+        let written = mt.api_url.trim().parse::<reqwest::Url>().ok();
+        let base = match written.filter(|_| mt.mode == MediaMtxMode::External) {
+            // Somebody else decides where it is, maybe below a path or on the
+            // usual web ports.
+            Some(mut url) => {
+                let _ = (url.set_username(""), url.set_password(None));
+                url.as_str().trim_end_matches('/').to_string()
+            }
+            // The generated config makes MediaMTX listen here.
+            None => {
+                let (host, port) = host_port(&mt.api_url, 9997);
+                format!("http://{}", join_host_port(&host, port))
+            }
         };
-        let (host, port) = host_port(&mt.api_url, 9997);
-        Self {
-            base: format!("{scheme}://{}", join_host_port(&host, port)),
-            auth,
-        }
+        Self { base, auth }
     }
 }
 

@@ -49,6 +49,9 @@ const SHORT_PAUSE_MS: i64 = 7_000;
 const RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 /// How long we let ffmpeg flush after mpv finishes before declaring done.
 const FLUSH_GRACE: Duration = Duration::from_secs(10);
+/// mpv goes by what is in a file, not by its name: a playlist called movie.mp4
+/// would put any other file on this machine, or a website, on the air.
+const NO_REFERENCES: &str = "--access-references=no";
 
 /// Where the two mpv instances listen for commands. Whoever can write there
 /// controls mpv (which can run programs), so the names are unguessable and on
@@ -639,6 +642,7 @@ async fn spawn_pipeline(
         "--no-config",
         "--no-terminal",
         "--msg-level=all=warn",
+        NO_REFERENCES,
         &format!("--input-ipc-server={}", ipc.encoder),
         "--o=-",
         "--of=flv",
@@ -702,6 +706,7 @@ async fn spawn_monitor(
         "--no-config",
         "--no-terminal",
         "--msg-level=all=warn",
+        NO_REFERENCES,
         &format!("--input-ipc-server={}", ipc.monitor),
     ]);
     if pos > 0.2 {

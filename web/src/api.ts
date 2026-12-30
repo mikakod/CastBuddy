@@ -6,7 +6,7 @@ export interface Destination {
   url: string;
   key: string;
   enabled: boolean;
-  accept_any_certificate?: boolean;
+  accept_any_certificate: boolean;
 }
 
 export interface DestinationStatus extends Destination {
@@ -168,15 +168,16 @@ export const api = {
   playerMonitor: (monitor: boolean) => req<PlayerStatus>("POST", "/player/monitor", { monitor }),
 };
 
-/** Minimal WHEP client: POST our SDP offer to the daemon's preview proxy. */
-export async function whepPlay(video: HTMLVideoElement, path: string): Promise<RTCPeerConnection> {
+/**
+ * Minimal WHEP client: POST our SDP offer to the daemon's preview proxy.
+ * `show` can be called before this returns, and after the viewer lost interest.
+ */
+export async function whepPlay(path: string, show: (stream: MediaStream) => void): Promise<RTCPeerConnection> {
   const pc = new RTCPeerConnection({ iceServers: [] });
   try {
     pc.addTransceiver("video", { direction: "recvonly" });
     pc.addTransceiver("audio", { direction: "recvonly" });
-    pc.ontrack = (ev) => {
-      if (video.srcObject !== ev.streams[0]) video.srcObject = ev.streams[0];
-    };
+    pc.ontrack = (ev) => show(ev.streams[0]);
     await pc.setLocalDescription(await pc.createOffer());
     // The offer has to contain every candidate: MediaMTX gets it in one piece.
     await new Promise<void>((resolve) => {

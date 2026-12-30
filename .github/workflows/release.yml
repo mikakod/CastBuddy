@@ -105,7 +105,8 @@ jobs:
 
   image:
     name: Image (${{ matrix.platform }})
-    needs: verify
+    # The dashboard job checks the version; nothing goes out under a wrong tag.
+    needs: [verify, dashboard]
     strategy:
       fail-fast: false
       matrix:

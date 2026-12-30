@@ -1,5 +1,6 @@
-//! The web dashboard's files: from `web_dist` on disk if they are there
-//! (development, Docker), otherwise the copy built into this binary.
+//! The web dashboard's files: the copy built into this binary, or those in
+//! `web_dist` if that was set to another folder (Docker does) or if there is
+//! no copy inside.
 
 use std::path::Path;
 
@@ -15,7 +16,10 @@ static EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/dashboar
 
 pub fn router(web_dist: &str) -> Router {
     let index = Path::new(web_dist).join("index.html");
-    let files = if index.is_file() {
+    // Older versions had no copy inside and needed the files in the default
+    // folder. If they are still there, they do not fit this program.
+    let chosen = web_dist != crate::config::default_web_dist() || EMBEDDED.is_empty();
+    let files = if chosen && index.is_file() {
         Router::new().fallback_service(ServeDir::new(web_dist).fallback(ServeFile::new(index)))
     } else if !EMBEDDED.is_empty() {
         Router::new().fallback(|uri: Uri| async move { embedded(uri.path()) })

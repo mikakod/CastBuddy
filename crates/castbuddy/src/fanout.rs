@@ -170,6 +170,8 @@ pub async fn supervisor(state: SharedState) {
 
 /// Bring every relay in line with the config and with what is live.
 pub async fn check_relays(state: &SharedState) {
+    // First the lock, then the config: whoever comes last sees the latest one.
+    let mut relays = state.fanout.lock().await;
     let (destinations, pull_from, ffmpeg) = {
         let cfg = state.config.read().await;
         (
@@ -179,7 +181,6 @@ pub async fn check_relays(state: &SharedState) {
         )
     };
     let live = state.live();
-    let mut relays = state.fanout.lock().await;
 
     relays.retain(|id, relay| {
         let keep = destinations.iter().any(|d| d.id == *id);

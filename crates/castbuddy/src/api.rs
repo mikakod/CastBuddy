@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::access::ClientIp;
-use crate::config::{unix_now, Config, Destination, MediaMtxMode, PublishKey, Share};
+use crate::config::{unique_id, unix_now, Config, Destination, MediaMtxMode, PublishKey, Share};
 use crate::player::Tools;
 use crate::state::{internal, ApiError, SharedState};
 
@@ -386,32 +386,6 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn slugify(name: &str) -> String {
-    let base: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    if base.is_empty() {
-        "stream".into()
-    } else {
-        base
-    }
-}
-
-/// `name`, or `name-2`, `name-3`, ... - whichever nobody uses yet.
-fn unique_id(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let base = slugify(name);
-    std::iter::once(base.clone())
-        .chain((2..).map(|n| format!("{base}-{n}")))
-        .find(|id| !taken(id))
-        .expect("endless iterator")
-}
-
 async fn create_destination(
     State(state): State<SharedState>,
     Json(input): Json<DestinationInput>,
@@ -616,14 +590,11 @@ async fn restart_mediamtx(State(state): State<SharedState>) -> Result<StatusCode
             "MediaMTX runs on its own here (mode = \"external\"); restart it there",
         ));
     }
-    if state.reload_config().await? {
-        tracing::info!("picked up the edited config");
-        if state.config.read().await.mediamtx.mode != MediaMtxMode::Managed {
-            return Err((
-                StatusCode::CONFLICT,
-                "`mode` was changed; restart CastBuddy to apply that".into(),
-            ));
-        }
+    if state.reload_config().await?.mediamtx.mode != MediaMtxMode::Managed {
+        return Err((
+            StatusCode::CONFLICT,
+            "`mode` was changed; restart CastBuddy to apply that".into(),
+        ));
     }
     state.restart_mediamtx().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)

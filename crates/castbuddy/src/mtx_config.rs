@@ -129,6 +129,9 @@ pub fn key_problem(key: &PublishKey) -> Option<&'static str> {
         Some("its path contains characters MediaMTX does not allow")
     } else if key.key.trim().is_empty() {
         Some("it has no secret")
+    } else if key.key.starts_with("REPLACE_ME") {
+        // Copied from the example file that came with 0.1.1 and older.
+        Some("its secret comes from the example file, so everybody knows it. Create a new key instead")
     } else {
         None
     }

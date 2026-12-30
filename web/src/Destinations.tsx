@@ -27,7 +27,7 @@ export default function Destinations(props: { destinations: DestinationStatus[];
 
   const edit = (d: DestinationStatus | null) => {
     setEditing(d);
-    setInput(d ? { ...EMPTY, name: d.name, url: d.url, key: d.key, accept_any_certificate: !!d.accept_any_certificate } : EMPTY);
+    setInput(d ? { ...EMPTY, name: d.name, url: d.url, key: d.key, accept_any_certificate: d.accept_any_certificate } : EMPTY);
     setShowKey(false);
   };
   const encrypted = /^\s*rtmps:/i.test(input.url);

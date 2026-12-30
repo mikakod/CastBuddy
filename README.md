@@ -311,6 +311,8 @@ For safety, nothing outside the container can stream in at first. To let OBS on 
   docker restart castbuddy
   ```
 
+If you also [let guests in](#guests-streaming-in), the container only takes encrypted streams. Create a key for yourself under *Stream keys* and use its two fields in OBS.
+
 ---
 
 ## Settings
