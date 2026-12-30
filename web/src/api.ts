@@ -6,6 +6,7 @@ export interface Destination {
   url: string;
   key: string;
   enabled: boolean;
+  accept_any_certificate?: boolean;
 }
 
 export interface DestinationStatus extends Destination {
@@ -20,6 +21,8 @@ export interface DestinationInput {
   name: string;
   url: string;
   key: string;
+  /** rtmps:// only: for one's own server with a self-signed certificate. */
+  accept_any_certificate: boolean;
 }
 
 export interface LivePath {

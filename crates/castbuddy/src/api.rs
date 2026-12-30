@@ -321,6 +321,8 @@ struct DestinationInput {
     url: String,
     #[serde(default)]
     key: String,
+    #[serde(default)]
+    accept_any_certificate: bool,
 }
 
 impl DestinationInput {
@@ -348,6 +350,7 @@ impl DestinationInput {
             name: name.into(),
             url: url.into(),
             key: key.into(),
+            ..self
         })
     }
 }
@@ -425,6 +428,7 @@ async fn create_destination(
                 url: input.url,
                 key: input.key,
                 enabled: false,
+                accept_any_certificate: input.accept_any_certificate,
             };
             cfg.destinations.push(dest.clone());
             Ok(dest)
@@ -461,7 +465,8 @@ async fn update_destination(
 ) -> Result<Json<Destination>, ApiError> {
     let input = input.checked()?;
     edit_destination(&state, &id, |d| {
-        (d.name, d.url, d.key) = (input.name, input.url, input.key)
+        (d.name, d.url, d.key) = (input.name, input.url, input.key);
+        d.accept_any_certificate = input.accept_any_certificate;
     })
     .await
 }

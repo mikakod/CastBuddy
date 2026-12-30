@@ -3,7 +3,7 @@ import { api, DestinationInput, DestinationStatus } from "./api";
 import { useAction } from "./hooks";
 import { ErrorText } from "./ui";
 
-const EMPTY: DestinationInput = { name: "", url: "", key: "" };
+const EMPTY: DestinationInput = { name: "", url: "", key: "", accept_any_certificate: false };
 
 const PRESETS: [string, string][] = [
   ["YouTube", "rtmps://a.rtmps.youtube.com:443/live2"],
@@ -27,12 +27,14 @@ export default function Destinations(props: { destinations: DestinationStatus[];
 
   const edit = (d: DestinationStatus | null) => {
     setEditing(d);
-    setInput(d ? { name: d.name, url: d.url, key: d.key } : EMPTY);
+    setInput(d ? { ...EMPTY, name: d.name, url: d.url, key: d.key, accept_any_certificate: !!d.accept_any_certificate } : EMPTY);
     setShowKey(false);
   };
+  const encrypted = /^\s*rtmps:/i.test(input.url);
   const submit = async (ev: FormEvent) => {
     ev.preventDefault();
-    const save = () => (editing ? api.updateDestination(editing.id, input) : api.createDestination(input));
+    const data = { ...input, accept_any_certificate: encrypted && input.accept_any_certificate };
+    const save = () => (editing ? api.updateDestination(editing.id, data) : api.createDestination(data));
     if (await run(save)) edit(null);
   };
   const set = (part: Partial<DestinationInput>) => setInput({ ...input, ...part });
@@ -124,6 +126,16 @@ export default function Destinations(props: { destinations: DestinationStatus[];
             </button>
           </span>
         </label>
+        {encrypted && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={input.accept_any_certificate}
+              onChange={(e) => set({ accept_any_certificate: e.target.checked })}
+            />
+            Accept any certificate (only for your own server with a self-signed one)
+          </label>
+        )}
         <ErrorText>{error}</ErrorText>
         <div className="actions">
           <button className="btn btn-primary" type="submit" disabled={busy}>

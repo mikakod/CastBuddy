@@ -42,6 +42,19 @@ pub fn program(name: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| bare.to_path_buf())
 }
 
+/// The file with the certificate authorities this system trusts. Windows has no
+/// such file, and programs there ask the system instead.
+pub fn trusted_authorities() -> Option<&'static str> {
+    [
+        "/etc/ssl/certs/ca-certificates.crt", // Debian, Ubuntu, Arch, Alpine
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // Fedora, RHEL
+        "/etc/ssl/ca-bundle.pem",             // openSUSE
+        "/etc/ssl/cert.pem",                  // macOS, BSD
+    ]
+    .into_iter()
+    .find(|p| cfg!(unix) && std::path::Path::new(p).is_file())
+}
+
 /// True inside Docker or Podman, where "this computer" is not the one the
 /// operator sits at.
 pub fn in_container() -> bool {

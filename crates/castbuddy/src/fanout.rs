@@ -79,12 +79,16 @@ impl LogBuffer {
 struct Relay {
     child: Child,
     source: String,
-    target: String,
+    target: Target,
     started: Instant,
     sent: Arc<Mutex<Sent>>,
     /// The last thing ffmpeg said: the reason, if it fails.
     said: Arc<Mutex<Option<String>>>,
 }
+
+/// Where a relay sends to: the URL with the key in it, and whether the server
+/// may show any certificate.
+type Target = (String, bool);
 
 /// How much went out so far, and when that number last grew.
 struct Sent {
@@ -232,7 +236,7 @@ pub async fn check_relays(state: &SharedState) {
             }
         };
 
-        let target = dest.target_url();
+        let target = (dest.target_url(), dest.accept_any_certificate);
         if let Some(relay) = &st.relay {
             if relay.source == source && relay.target == target {
                 let (started, silent) = {
@@ -277,7 +281,7 @@ fn spawn(
     dest: &Destination,
     input: &str,
     source: &str,
-    target: String,
+    target: Target,
     ffmpeg: &str,
 ) {
     let mut cmd = Command::new(crate::platform::program(ffmpeg));
@@ -293,7 +297,8 @@ fn spawn(
             "-flvflags",
             "no_duration_filesize",
         ])
-        .arg(&target)
+        .args(certificate_options(&target))
+        .arg(&target.0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -330,9 +335,17 @@ fn spawn(
                 let (logs, secrets, said) = (st.logs.clone(), secrets(dest), said.clone());
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
+                    // ffmpeg ends with "Input/output error" for nearly everything;
+                    // what it said about the certificate before is the reason.
+                    let mut untrusted = false;
                     while let Ok(Some(line)) = lines.next_line().await {
                         let line = redact(&line, &secrets);
-                        *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
+                        untrusted |= is_about_certificate(&line);
+                        *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(if untrusted {
+                            UNTRUSTED.into()
+                        } else {
+                            line.clone()
+                        });
                         logs.push(line);
                     }
                 });
@@ -359,6 +372,47 @@ fn spawn(
         ),
         Err(e) => st.failed(&dest.name, format!("ffmpeg cannot be started: {e}")),
     }
+}
+
+const UNTRUSTED: &str = "nothing was sent: this server cannot prove who it is \
+    (its certificate is not trusted). If it is your own server, edit this \
+    destination and accept any certificate";
+
+/// Older ffmpeg versions send to whoever answers, and only the certificate
+/// tells the real server from somebody in between who wants the stream key.
+/// Newer ones refuse self-signed certificates unless told otherwise.
+fn certificate_options((url, accept_any): &Target) -> Vec<&'static str> {
+    let encrypted = url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("rtmps://"));
+    match (encrypted, accept_any) {
+        (false, _) => vec![],
+        (true, true) => vec!["-tls_verify", "0"],
+        (true, false) => {
+            let mut options = vec!["-tls_verify", "1"];
+            // Builds with OpenSSL do not look for this file by themselves.
+            if let Some(file) = crate::platform::trusted_authorities() {
+                options.extend(["-ca_file", file]);
+            }
+            options
+        }
+    }
+}
+
+/// Does this line of ffmpeg's say that the server's certificate is not good
+/// enough? OpenSSL, GnuTLS and Windows (as a number) each have their own words.
+fn is_about_certificate(line: &str) -> bool {
+    [
+        "certificate verify failed",
+        "certificate failed verification",
+        "certificate's owner does not match",
+        "0x80090322",
+        "0x80090325",
+        "0x80090327",
+        "0x80090328",
+    ]
+    .iter()
+    .any(|words| line.contains(words))
 }
 
 /// From ffmpeg's `-progress` lines. More than 0 means that the destination has
@@ -436,7 +490,30 @@ mod tests {
             url: url.into(),
             key: key.into(),
             enabled: true,
+            accept_any_certificate: false,
         }
+    }
+
+    #[test]
+    fn encrypted_destinations_have_to_prove_who_they_are() {
+        let options = |url: &str, any| certificate_options(&(url.to_string(), any));
+        assert!(options("rtmp://live.twitch.tv/app", false).is_empty());
+        assert!(options("rtmp://x", true).is_empty());
+        for url in ["rtmps://a.rtmps.youtube.com:443/live2/KEY", "RTMPS://a/b"] {
+            assert_eq!(options(url, false)[..2], ["-tls_verify", "1"], "{url}");
+            assert_eq!(options(url, true), ["-tls_verify", "0"], "{url}");
+        }
+        for line in [
+            "[tls @ 0x5614] error:0A000086:SSL routines::certificate verify failed",
+            "[tls @ 0x562f] The certificate's owner does not match hostname a.example",
+            "[tls @ 0x555a] Peer certificate failed verification",
+            "[tls @ 0000] Creating security context failed (0x80090325)",
+        ] {
+            assert!(is_about_certificate(line), "{line}");
+        }
+        assert!(!is_about_certificate(
+            "Error opening output files: Input/output error"
+        ));
     }
 
     #[test]

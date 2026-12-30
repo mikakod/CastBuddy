@@ -216,6 +216,10 @@ pub struct Destination {
     pub key: String,
     #[serde(default)]
     pub enabled: bool,
+    /// rtmps:// only: send even if the server cannot prove who it is. For
+    /// one's own server with a self-signed certificate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_any_certificate: bool,
 }
 
 impl Destination {
@@ -1001,6 +1005,7 @@ mod tests {
             url: "rtmp://a/b".into(),
             key: "k".into(),
             enabled: true,
+            accept_any_certificate: false,
         });
         let text = cfg.merged_into(by_hand).unwrap();
         assert!(
