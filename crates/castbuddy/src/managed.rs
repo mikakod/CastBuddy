@@ -183,6 +183,7 @@ impl AppState {
     async fn try_launch(&self, inner: &mut Inner) -> Result<(), String> {
         let cfg = self.config.read().await.clone();
         let binary = cfg.mediamtx.binary.as_str();
+        self.web_tls.save(&cfg.mediamtx)?;
         let version = self.write_mediamtx_config(&cfg).await?;
         self.mediamtx.retarget(&cfg.mediamtx);
         for (key, why) in cfg

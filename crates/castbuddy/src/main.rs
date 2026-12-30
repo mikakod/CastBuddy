@@ -8,6 +8,7 @@ mod fanout;
 mod files;
 mod hls;
 mod keys;
+mod local_tls;
 mod managed;
 mod mediamtx;
 mod mtx_config;

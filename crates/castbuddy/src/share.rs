@@ -560,8 +560,10 @@ pub fn private_files(cfg: &Config, config_path: &Path) -> Vec<PathBuf> {
         crate::files::tmp_name(config_path),
         PathBuf::from("logs"),
     ];
-    let generated = Path::new(&cfg.mediamtx.config_path);
-    files.extend([generated.to_path_buf(), crate::files::tmp_name(generated)]);
+    let generated = std::iter::once(cfg.mediamtx.config_path.clone())
+        .chain(cfg.mediamtx.web_tls_files())
+        .map(PathBuf::from);
+    files.extend(generated.flat_map(|path| [crate::files::tmp_name(&path), path]));
     if !cfg.mediamtx.tls_key.trim().is_empty() {
         files.push(cfg.mediamtx.tls_key.trim().into());
     }
@@ -976,6 +978,7 @@ mod tests {
             "castbuddy.toml",
             "Castbuddy.toml.bak",
             "mediamtx.generated.yml",
+            "mediamtx.generated.yml.key",
             "key.pem",
             "logs/castbuddy.log",
             ".git/config",
@@ -1003,6 +1006,7 @@ mod tests {
             "castbuddy.toml",
             "Castbuddy.toml.bak",
             "mediamtx.generated.yml",
+            "mediamtx.generated.yml.key",
             "key.pem",
             "logs",
             "logs/castbuddy.log",

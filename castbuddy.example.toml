@@ -59,6 +59,8 @@ webrtc_url = "http://127.0.0.1:8889"
 
 # Who can reach those ports. "0.0.0.0" opens one to your network, e.g.
 # rtmp_bind for OBS on a second PC (unencrypted, trusted networks only).
+# Leave hls_bind and webrtc_bind as they are: share links are the way to watch,
+# and closed, these two only talk to CastBuddy itself.
 rtmp_bind = "127.0.0.1"
 hls_bind = "127.0.0.1"
 webrtc_bind = "127.0.0.1"

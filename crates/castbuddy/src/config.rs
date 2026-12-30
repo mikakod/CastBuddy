@@ -356,11 +356,17 @@ impl MediaMtxConfig {
     }
 
     pub fn local_hls_url(&self) -> String {
-        self.local_url("http", &self.hls_url, &self.hls_bind, 8888)
+        self.local_url(
+            web_scheme(&self.hls_bind),
+            &self.hls_url,
+            &self.hls_bind,
+            8888,
+        )
     }
 
     pub fn local_webrtc_url(&self) -> String {
-        self.local_url("http", &self.webrtc_url, &self.webrtc_bind, 8889)
+        let scheme = web_scheme(&self.webrtc_bind);
+        self.local_url(scheme, &self.webrtc_url, &self.webrtc_bind, 8889)
     }
 
     /// The URL under which this machine reaches one of MediaMTX's listeners.
@@ -376,6 +382,12 @@ impl MediaMtxConfig {
         };
         let port = host_port(url, default_port).1;
         format!("{scheme}://{}", join_host_port(host, port))
+    }
+
+    /// Certificate and key of MediaMTX's web ports (managed mode), see
+    /// `local_tls`.
+    pub fn web_tls_files(&self) -> [String; 2] {
+        [".crt", ".key"].map(|ending| format!("{}{ending}", self.config_path))
     }
 
     /// Addresses of this machine that MediaMTX is bound to. What CastBuddy
@@ -462,6 +474,15 @@ pub fn is_loopback(host: &str) -> bool {
     host.is_empty()
         || host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// How to talk to one of MediaMTX's web ports in managed mode.
+fn web_scheme(bind: &str) -> &'static str {
+    if crate::local_tls::covers(bind) {
+        "https"
+    } else {
+        "http"
+    }
 }
 
 /// The name under which others reach a listener bound to `bind`.
@@ -926,12 +947,17 @@ mod tests {
             ("::1", "[::1]"),
             ("100.101.1.2", "100.101.1.2"),
         ] {
+            // Opened to others, the web ports speak plain HTTP.
+            let web = match bind {
+                "0.0.0.0" | "::" | "100.101.1.2" => "http",
+                _ => "https",
+            };
             let mt = mt(&format!(
                 "hls_url = \"http://127.0.0.1:18888/\"\nrtmp_bind = {bind:?}\nhls_bind = {bind:?}\nwebrtc_bind = {bind:?}"
             ));
             assert_eq!(mt.local_ingest_url(), format!("rtmp://{host}:1935"));
-            assert_eq!(mt.local_hls_url(), format!("http://{host}:18888"));
-            assert_eq!(mt.local_webrtc_url(), format!("http://{host}:8889"));
+            assert_eq!(mt.local_hls_url(), format!("{web}://{host}:18888"));
+            assert_eq!(mt.local_webrtc_url(), format!("{web}://{host}:8889"));
             let own: Vec<String> = mt.own_addresses().iter().map(IpAddr::to_string).collect();
             assert_eq!(
                 own.first().is_some_and(|ip| ip == bind),

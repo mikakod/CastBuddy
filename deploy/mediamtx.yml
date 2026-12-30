@@ -23,7 +23,12 @@ rtmp: true
 rtmpAddress: 127.0.0.1:1935
 hls: true
 hlsAddress: 127.0.0.1:8888
-webrtc: true
+
+# Only for the WebRTC preview in the dashboard; without it you still have the
+# HLS preview. Better leave it off: in browsers that do not ask before a
+# website contacts your own computer, a hostile one could go live through it.
+# In managed mode, CastBuddy closes that door with a certificate.
+webrtc: false
 webrtcAddress: 127.0.0.1:8889
 webrtcLocalUDPAddress: 127.0.0.1:8189
 

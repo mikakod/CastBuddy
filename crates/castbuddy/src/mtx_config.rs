@@ -8,7 +8,9 @@
 //!   from outside goes through share links, never through MediaMTX itself;
 //! - the control API can run commands on this machine, so in managed mode only
 //!   the daemon can use it, with a password that changes on every start;
-//! - browsers get no cross-origin access: no website may read the stream;
+//! - browsers get no cross-origin access, and on this machine the web ports
+//!   show a certificate that only the daemon trusts: no website may read the
+//!   stream or go live;
 //! - every protocol CastBuddy does not use is off;
 //! - `strict` removes the wildcard path, so unknown names are refused;
 //! - TLS certs enable RTMPS on :1936. When that listener is reachable from
@@ -286,6 +288,17 @@ pub fn render(cfg: &Config, version: Option<Version>, api: &ApiAuth) -> String {
         json!(join_host_port(&mt.webrtc_bind, 8189)),
     );
 
+    // Closed to other devices, these two only have to talk to CastBuddy. The
+    // certificate keeps websites out, see `local_tls`.
+    for (server, bind) in [("hls", &mt.hls_bind), ("webrtc", &mt.webrtc_bind)] {
+        if crate::local_tls::covers(bind) {
+            let [certificate, key] = mt.web_tls_files();
+            set(&format!("{server}Encryption"), json!(true));
+            set(&format!("{server}ServerCert"), json!(certificate));
+            set(&format!("{server}ServerKey"), json!(key));
+        }
+    }
+
     // The default "*" would let every website read the stream of whoever has
     // it open. The dashboard and share pages proxy it instead.
     for server in ["api", "hls", "webrtc"] {
@@ -356,6 +369,22 @@ mod tests {
         for origins in ["apiAllowOrigins", "hlsAllowOrigins", "webrtcAllowOrigins"] {
             assert_eq!(y[origins], json!([]), "{origins}");
         }
+    }
+
+    #[test]
+    fn closed_web_ports_show_a_certificate_no_browser_trusts() {
+        let y = rendered(&Config::default(), None);
+        for server in ["hls", "webrtc"] {
+            assert_eq!(y[format!("{server}Encryption")], true, "{server}");
+            for (key, ending) in [("ServerCert", "crt"), ("ServerKey", "key")] {
+                let file = format!("mediamtx.generated.yml.{ending}");
+                assert_eq!(y[format!("{server}{key}")], *file, "{server}");
+            }
+        }
+        // Whoever opens one to the network has players that do not know it.
+        let y = rendered(&cfg("[mediamtx]\nhls_bind = \"0.0.0.0\""), None);
+        assert!(y.get("hlsEncryption").is_none());
+        assert_eq!(y["webrtcEncryption"], true);
     }
 
     #[test]

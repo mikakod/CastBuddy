@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::access::{AccessLog, RateLimiter, TrustedProxies, SHARE_BURST, SHARE_RATE_PER_SEC};
 use crate::config::Config;
 use crate::fanout::DestState;
+use crate::local_tls::LocalTls;
 use crate::managed::Managed;
 use crate::mediamtx::{Live, MediaMtxClient};
 use crate::player::Player;
@@ -35,6 +36,8 @@ pub struct AppState {
     pub stream_http: reqwest::Client,
     pub mediamtx: MediaMtxClient,
     pub managed: Managed,
+    /// What MediaMTX's web ports identify themselves with (managed mode).
+    pub web_tls: LocalTls,
     /// Stream key changes that MediaMTX does not know about yet.
     pub key_changes: Mutex<KeyChanges>,
     /// What is being published right now.
@@ -74,9 +77,12 @@ impl AppState {
     ) -> SharedState {
         // Every upstream is MediaMTX, normally on loopback: short timeouts are
         // safe, and a system-wide HTTP proxy has no business in between.
+        let web_tls = LocalTls::new();
+        let own = reqwest::Certificate::from_der(&web_tls.certificate).expect("a certificate");
         let client = || {
             reqwest::Client::builder()
                 .no_proxy()
+                .add_root_certificate(own.clone())
                 .connect_timeout(Duration::from_secs(3))
                 .pool_max_idle_per_host(32)
                 .tcp_keepalive(Duration::from_secs(30))
@@ -103,6 +109,7 @@ impl AppState {
             http,
             stream_http,
             managed: Managed::new(),
+            web_tls,
             key_changes: Default::default(),
             live: watch::Sender::new(Live::default()),
             poll_now: Notify::new(),
