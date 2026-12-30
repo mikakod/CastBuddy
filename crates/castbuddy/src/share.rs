@@ -657,6 +657,8 @@ pub fn list(
     private: &[PathBuf],
 ) -> std::io::Result<Vec<Entry>> {
     let own: Vec<_> = private.iter().filter_map(|p| file_id(p)).collect();
+    // `known_id` relies on this: Windows has several ways to write one path.
+    let dir = std::fs::canonicalize(dir)?;
     let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
         .flatten()
         .filter_map(|entry| {
