@@ -506,7 +506,7 @@ cargo test
 
 `.github/smoke-test.sh` builds on the container: it goes live, watches, downloads and checks which ports are open. Run it on a fresh checkout after `docker compose -f deploy/docker-compose.yml build`.
 
-**A new release:** raise the version in `crates/castbuddy/Cargo.toml`, run the *Release* workflow by hand once (a rehearsal that publishes nothing), then push a tag like `v0.2.0`. You get a draft with the programs for Windows and Linux, and the Docker image.
+**A new release:** raise the version in `crates/castbuddy/Cargo.toml`, then open the *Actions* tab → *Release* → *Run workflow*. As it is, that is a rehearsal that publishes nothing. With *Publish this version* ticked, it creates the tag and the Docker image, and a draft with the programs for Windows and Linux. Click *Publish* on the draft, and the release is out.
 
 </details>
 
