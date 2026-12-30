@@ -2,3 +2,5 @@
 # CRLF checkout breaks them (#!/bin/sh^M: bad interpreter). Keep them LF.
 *.sh text eol=lf
 Dockerfile text eol=lf
+# hls.js exactly as published on npm (CI compares it).
+crates/castbuddy/assets/hls.min.js -text linguist-vendored

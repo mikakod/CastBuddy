@@ -1,28 +1,34 @@
-use std::net::SocketAddr;
+//! The dashboard's REST API. It has no login: it is only reachable from this
+//! machine, and `guard` keeps websites open in a local browser out.
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Extension, Path, Query, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tower_http::services::{ServeDir, ServeFile};
 
-use crate::config::{Config, Destination};
-use crate::state::SharedState;
+use crate::access::ClientIp;
+use crate::config::{unique_id, unix_now, Config, Destination, MediaMtxMode, PublishKey, Share};
+use crate::player::Tools;
+use crate::state::{internal, ApiError, SharedState};
 
 /// Handlers here are all quick (local API + loopback MediaMTX); a ceiling
 /// stops a wedged upstream from pinning dashboard requests open forever.
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn router(state: SharedState, web_dist: String, port: u16) -> Router {
+pub fn router(state: SharedState, web_dist: &str) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/config", get(get_config))
-        .route("/destinations", get(list_destinations).post(create_destination))
+        .route(
+            "/destinations",
+            get(list_destinations).post(create_destination),
+        )
         .route(
             "/destinations/{id}",
             axum::routing::put(update_destination).delete(delete_destination),
@@ -34,13 +40,17 @@ pub fn router(state: SharedState, web_dist: String, port: u16) -> Router {
         .route("/destinations/{id}/disable", post(disable_destination))
         .route("/sources", get(sources))
         .route("/sources/vlc", get(vlc_command))
-        .route("/publish-keys", get(list_publish_keys).post(create_publish_key))
+        .route(
+            "/publish-keys",
+            get(list_publish_keys).post(create_publish_key),
+        )
         .route("/publish-keys/{id}", delete(delete_publish_key))
         .route("/publish-keys/{id}/enable", post(enable_publish_key))
         .route("/publish-keys/{id}/disable", post(disable_publish_key))
         .route("/shares", get(list_shares).post(create_share))
         .route("/shares/{id}", delete(delete_share))
         .route("/preview/{*path}", post(preview_whep))
+        .route("/hls/{*path}", get(preview_hls))
         .route("/mediamtx/restart", post(restart_mediamtx))
         .route("/player/status", get(player_status))
         .route("/player/browse", get(player_browse))
@@ -50,91 +60,154 @@ pub fn router(state: SharedState, web_dist: String, port: u16) -> Router {
         .route("/player/seek", post(player_seek))
         .route("/player/stop", post(player_stop))
         .route("/player/monitor", post(player_monitor))
+        .fallback(|| async { (StatusCode::NOT_FOUND, "no such API endpoint") })
         .layer(axum::middleware::from_fn(api_timeout))
-        .layer(axum::middleware::from_fn(api_access_log));
-
-    let api = api.with_state(state);
-
-    let index_path = format!("{web_dist}/index.html");
-    let static_files = ServeDir::new(&web_dist).fallback(ServeFile::new(index_path));
+        .layer(axum::middleware::from_fn(api_access_log))
+        .with_state(state.clone());
 
     Router::new()
         .nest("/api/v1", api)
-        .fallback_service(static_files)
-        // The API has no auth, so the loopback bind is its only boundary -
-        // and a loopback bind alone does not stop DNS rebinding (a website
-        // resolving its own name to 127.0.0.1 becomes same-origin with the
-        // dashboard). The Host check below closes that hole.
-        .layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                host_guard(port, request, next)
-            },
-        ))
+        .merge(crate::dashboard::router(web_dist))
+        .layer(axum::middleware::from_fn(security_headers))
+        .layer(axum::middleware::from_fn_with_state(state, guard))
 }
 
-/// Only accept requests addressed to this machine's loopback name. A
-/// rebinding website always carries the attacker's hostname in the Host
-/// header (the browser sends what the user typed), which is never allowed,
-/// so it can neither read nor mutate the API.
-async fn host_guard(
-    port: u16,
+// ---------- keeping websites out ----------
+//
+// The API has no login, so the loopback bind is its boundary - but every
+// website open in a browser on this machine is inside it. Two checks keep
+// them out:
+// - Host: a site that points its own name at 127.0.0.1 (DNS rebinding) would
+//   be same-origin with the dashboard, but still sends its own name;
+// - Sec-Fetch-Site / Origin: any other site can send requests here without
+//   seeing the answer ("stop the player", "delete that key"). Browsers say
+//   where a request comes from, and scripts cannot change that.
+
+async fn guard(
+    State(state): State<SharedState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let host = request
-        .headers()
+    let headers = request.headers();
+    let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !host_allowed(host, port) {
-        tracing::warn!(target: "access", "host guard: rejected Host {host:?}");
-        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    let problem = if !host_allowed(host) {
+        Some("open the dashboard as http://127.0.0.1 or http://localhost; it does not answer to other names")
+    } else if request.uri().path().starts_with("/api") && from_another_site(headers, host) {
+        Some("requests from other websites are not allowed")
+    } else {
+        None
+    };
+    let Some(problem) = problem else {
+        return next.run(request).await;
+    };
+    let ip = request.extensions().get::<ClientIp>().copied();
+    if ip.is_none_or(|ip| {
+        state
+            .access
+            .first("guard", ip, problem, Duration::from_secs(60))
+    }) {
+        tracing::warn!(
+            target: "access",
+            "dashboard: refused {} {} (Host {host:?}, Origin {:?}): {problem}",
+            request.method(), request.uri().path(), request.headers().get(header::ORIGIN)
+        );
     }
-    next.run(request).await
+    (StatusCode::FORBIDDEN, problem).into_response()
 }
 
-/// True for the loopback names a local browser actually uses, on the
-/// dashboard port (with or without the port suffix).
-fn host_allowed(host: &str, port: u16) -> bool {
+/// True for the names a browser on this machine uses. The port does not
+/// matter: it differs behind `ssh -L` or a Docker port mapping, and a website
+/// cannot fake the name in front of it.
+fn host_allowed(host: &str) -> bool {
     let host = host.trim().to_ascii_lowercase();
-    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
-        || host == format!("127.0.0.1:{port}")
-        || host == format!("localhost:{port}")
-        || host == format!("[::1]:{port}")
+    let name = match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && !name.ends_with(':') =>
+        {
+            name
+        }
+        _ => host.as_str(),
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
-/// Handlers here are all quick (local API + loopback MediaMTX); a ceiling
-/// stops a wedged upstream from pinning dashboard requests open forever.
-async fn api_timeout(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let method = request.method().to_string();
-    let path = request.uri().path().to_string();
-    match tokio::time::timeout(API_TIMEOUT, next.run(request)).await {
-        Ok(resp) => resp,
-        Err(_) => {
-            tracing::warn!(target: "access", "{method} {path} 504 (timed out after {API_TIMEOUT:?})");
-            (StatusCode::GATEWAY_TIMEOUT, "upstream timed out").into_response()
-        }
+/// True if a browser says that this request was made by some other website.
+/// Programs like curl send neither header and are welcome.
+fn from_another_site(headers: &HeaderMap, host: &str) -> bool {
+    let value = |name: HeaderName| headers.get(name).map(|v| v.to_str().unwrap_or("?"));
+    match value(HeaderName::from_static("sec-fetch-site")) {
+        Some(site) => !matches!(site, "same-origin" | "none"),
+        // Browsers from before 2023.
+        None => value(header::ORIGIN).is_some_and(|origin| {
+            let from = origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"));
+            !from.is_some_and(|from| from.eq_ignore_ascii_case(host))
+        }),
     }
 }
 
-/// Dashboard access log: every state-changing call at info with the caller
-/// IP; the 2-second status poll stays at debug so the log remains readable.
-async fn api_access_log(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+async fn security_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let ip = crate::access::client_ip(&headers, Some(addr));
-    let method = request.method().to_string();
+    let api = request.uri().path().starts_with("/api");
+    let mut resp = next.run(request).await;
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("x-frame-options", "DENY"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+             img-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; base-uri 'none'; \
+             form-action 'self'; frame-ancestors 'none'",
+        ),
+    ] {
+        resp.headers_mut().insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    if api {
+        // Replies contain keys; they do not belong in a cache on disk.
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+async fn api_timeout(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match tokio::time::timeout(API_TIMEOUT, next.run(request)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "this took too long and was given up",
+        )
+            .into_response(),
+    }
+}
+
+/// Dashboard access log: changes at info with the caller's address. What the
+/// page polls stays at debug so the log remains readable.
+async fn api_access_log(
+    Extension(ip): Extension<ClientIp>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method().clone();
     let path = request.uri().path().to_string();
     let start = Instant::now();
     let resp = next.run(request).await;
-    let status = resp.status();
-    if path.ends_with("/status") {
-        tracing::debug!(target: "access", "{method} {path} {status} ip={ip} {}ms", start.elapsed().as_millis());
+    let (status, ms) = (resp.status(), start.elapsed().as_millis());
+    if method == axum::http::Method::GET {
+        tracing::debug!(target: "access", "{method} {path} {status} ip={ip} {ms}ms");
     } else {
-        tracing::info!(target: "access", "{method} {path} {status} ip={ip} {}ms", start.elapsed().as_millis());
+        tracing::info!(target: "access", "{method} {path} {status} ip={ip} {ms}ms");
     }
     resp
 }
@@ -143,98 +216,91 @@ async fn api_access_log(
 
 #[derive(Serialize)]
 struct StatusReply {
+    version: &'static str,
+    /// Problems with the config or a listener, in plain words.
+    warnings: Vec<String>,
     mediamtx_reachable: bool,
     mediamtx_error: Option<String>,
-    mediamtx_mode: String,
+    mediamtx_mode: MediaMtxMode,
+    /// Running in Docker: there is no screen, and OBS is on the outside.
+    in_container: bool,
+    /// The stream that relays and the preview follow.
     ingest_live: bool,
     ingest_path: Option<String>,
-    ingest_viewers: Option<usize>,
-    rtmp_url: String,
+    /// Everything that is being published right now.
+    live_paths: Vec<LivePath>,
     /// Port of the public share listener (shares: /watch/… and /d/…).
     public_port: u16,
-    /// Configured public base URL for share links (e.g. "http://example.com")
-    /// when `public-url-enabled` is on; null = build links from the
+    /// What share links start with, e.g. "https://example.com"; null = the
     /// dashboard's own hostname + `public_port`.
-    public_url: Option<String>,
-    /// Port of MediaMTX's HLS listener - the browser preview falls back to
-    /// HLS when WebRTC can't carry the stream (e.g. H264 with B-frames).
-    hls_port: u16,
+    share_base: Option<String>,
+    /// True if share links only work on this machine so far.
+    shares_local_only: bool,
+    /// Viewers per share link (only links somebody is watching).
+    share_viewers: HashMap<String, usize>,
     destinations: Vec<DestinationStatus>,
 }
 
 #[derive(Serialize)]
+struct LivePath {
+    path: String,
+    /// People watching through share links.
+    viewers: usize,
+}
+
+#[derive(Serialize)]
 struct DestinationStatus {
-    id: String,
-    name: String,
-    url: String,
-    key: String,
-    enabled: bool,
-    state: String,
+    #[serde(flatten)]
+    destination: Destination,
+    /// The URL without anything secret in it.
+    shown_url: String,
+    state: &'static str,
     last_error: Option<String>,
     logs: Vec<String>,
 }
 
 async fn status(State(state): State<SharedState>) -> Json<StatusReply> {
-    let cfg = state.config.read().await;
-    let (ingest, mediamtx_error) = match state.mediamtx.active_ingest(&state.http).await {
-        Ok(Some(p)) => (Some(p), None),
-        Ok(None) => (None, None),
-        Err(e) => (None, Some(format!("{e:#}"))),
-    };
-    let fanout = state.fanout.lock().await;
-
-    let destinations = {
-        let mut list = Vec::new();
-        for d in &cfg.destinations {
-            let (state_str, last_error, logs) = match fanout.get(&d.id) {
-                Some(st) => (
-                    st.status.as_str().to_string(),
-                    st.last_error.clone(),
-                    try_take_logs(&st.logs),
-                ),
-                None => ("stopped".to_string(), None, Vec::new()),
-            };
-            list.push(DestinationStatus {
-                id: d.id.clone(),
-                name: d.name.clone(),
-                url: d.url.clone(),
-                key: d.key.clone(),
-                enabled: d.enabled,
-                state: state_str,
-                last_error,
-                logs,
-            });
+    let cfg = state.config.read().await.clone();
+    let live = state.live();
+    let managed = cfg.mediamtx.mode == MediaMtxMode::Managed;
+    // "It is not running, because ..." beats "it does not answer".
+    let mediamtx_error = state.managed.trouble().filter(|_| managed).or(live.error);
+    let live_paths = live.streams.iter().map(|p| LivePath {
+        path: p.name.clone(),
+        viewers: state.viewers.of_stream(&p.name),
+    });
+    let share_viewers = cfg
+        .shares
+        .iter()
+        .map(|s| (s.id.clone(), state.viewers.of_share(&s.id)))
+        .filter(|(_, n)| *n > 0);
+    let relays = state.fanout.lock().await;
+    let destinations = cfg.destinations.iter().map(|d| {
+        let relay = relays.get(&d.id);
+        DestinationStatus {
+            shown_url: crate::fanout::shown_url(&d.url),
+            state: relay.map_or("stopped", |r| r.status.as_str()),
+            last_error: relay.and_then(|r| r.last_error.clone()),
+            logs: relay.map(|r| r.logs.lines()).unwrap_or_default(),
+            destination: d.clone(),
         }
-        list
-    };
-
+    });
     Json(StatusReply {
+        version: env!("CARGO_PKG_VERSION"),
+        warnings: state.warnings(),
         mediamtx_reachable: mediamtx_error.is_none(),
         mediamtx_error,
-        mediamtx_mode: format!("{:?}", cfg.mediamtx.mode).to_lowercase(),
-        ingest_live: ingest.is_some(),
-        ingest_path: ingest.as_ref().map(|p| p.name.clone()),
-        ingest_viewers: ingest.as_ref().and_then(|p| p.viewer_count()),
-        rtmp_url: cfg.mediamtx.rtmp_url.clone(),
+        mediamtx_mode: cfg.mediamtx.mode,
+        in_container: crate::platform::in_container(),
+        ingest_live: live.source.is_some(),
+        live_paths: live_paths.collect(),
+        ingest_path: live.source,
         public_port: cfg.server.public_port,
-        public_url: cfg.server.public_base_url(),
-        hls_port: cfg
-            .mediamtx
-            .hls_url
-            .parse::<reqwest::Url>()
-            .ok()
-            .and_then(|u| u.port())
-            .unwrap_or(8888),
-        destinations,
+        share_base: cfg.server.share_base_url(),
+        shares_local_only: cfg.server.shares_local_only(),
+        share_viewers: share_viewers.collect(),
+        destinations: destinations.collect(),
     })
-}
-
-/// Cheap helper: snapshot the log buffer without blocking the runtime.
-fn try_take_logs(buf: &crate::fanout::LogBuffer) -> Vec<String> {
-    match buf.try_lock() {
-        Ok(l) => l.iter().cloned().collect(),
-        Err(_) => Vec::new(),
-    }
 }
 
 // ---------- config ----------
@@ -255,20 +321,46 @@ struct DestinationInput {
     url: String,
     #[serde(default)]
     key: String,
+    #[serde(default)]
+    accept_any_certificate: bool,
 }
 
-fn validate(input: &DestinationInput) -> Result<(), (StatusCode, String)> {
-    if input.name.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "name is required".into()));
+impl DestinationInput {
+    fn checked(self) -> Result<Self, ApiError> {
+        let (name, url, key) = (self.name.trim(), self.url.trim(), self.key.trim());
+        validate_name(name)?;
+        let parsed = url.parse::<reqwest::Url>().ok();
+        if !parsed.is_some_and(|u| {
+            matches!(u.scheme(), "rtmp" | "rtmps") && u.host_str().is_some_and(|h| !h.is_empty())
+        }) {
+            return Err(bad_request(
+                "the URL must look like rtmp://host/app or rtmps://host/app",
+            ));
+        }
+        if url
+            .chars()
+            .chain(key.chars())
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(bad_request(
+                "the URL and the key must not contain spaces or line breaks",
+            ));
+        }
+        Ok(Self {
+            name: name.into(),
+            url: url.into(),
+            key: key.into(),
+            ..self
+        })
     }
-    validate_name(input.name.trim())?;
-    if !input.url.starts_with("rtmp://") && !input.url.starts_with("rtmps://") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "url must start with rtmp:// or rtmps://".into(),
-        ));
-    }
-    Ok(())
+}
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+fn not_found(what: &str) -> ApiError {
+    (StatusCode::NOT_FOUND, format!("{what} not found"))
 }
 
 /// A live target becomes one segment of the HLS proxy's upstream URL, so it
@@ -283,171 +375,130 @@ fn valid_live_target(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "_-.~".contains(c))
 }
 
-/// Operator-supplied names end up in the access log; control characters
-/// could forge log lines, so they are rejected outright.
-fn validate_name(name: &str) -> Result<(), (StatusCode, String)> {
+/// Names end up in the log; control characters could forge log lines.
+fn validate_name(name: &str) -> Result<(), ApiError> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(bad_request("the name must have 1 to 64 characters"));
+    }
     if name.chars().any(|c| c.is_control()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "name must not contain control characters".into(),
-        ));
+        return Err(bad_request("the name must not contain control characters"));
     }
     Ok(())
-}
-
-fn slugify(name: &str) -> String {
-    let base: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    if base.is_empty() {
-        "dest".into()
-    } else {
-        base
-    }
 }
 
 async fn create_destination(
     State(state): State<SharedState>,
     Json(input): Json<DestinationInput>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    validate(&input)?;
-    let mut cfg = state.config.write().await;
-    let mut id = slugify(&input.name);
-    let mut n = 2;
-    while cfg.destinations.iter().any(|d| d.id == id) {
-        id = format!("{}-{n}", slugify(&input.name));
-        n += 1;
-    }
-    let dest = Destination {
-        id,
-        name: input.name.trim().to_string(),
-        url: input.url.trim().to_string(),
-        key: input.key.trim().to_string(),
-        enabled: false,
-    };
-    cfg.destinations.push(dest.clone());
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+) -> Result<impl IntoResponse, ApiError> {
+    let input = input.checked()?;
+    let dest = state
+        .edit_config(|cfg| {
+            let id = unique_id(&input.name, |id| {
+                cfg.destinations.iter().any(|d| d.id == id)
+            });
+            let dest = Destination {
+                id,
+                name: input.name,
+                url: input.url,
+                key: input.key,
+                enabled: false,
+                accept_any_certificate: input.accept_any_certificate,
+            };
+            cfg.destinations.push(dest.clone());
+            Ok(dest)
+        })
+        .await?;
     Ok((StatusCode::CREATED, Json(dest)))
+}
+
+/// Change one destination and let its relay follow at once.
+async fn edit_destination(
+    state: &SharedState,
+    id: &str,
+    change: impl FnOnce(&mut Destination),
+) -> Result<Json<Destination>, ApiError> {
+    let dest = state
+        .edit_config(|cfg| {
+            let dest = cfg
+                .destinations
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| not_found("destination"))?;
+            change(dest);
+            Ok(dest.clone())
+        })
+        .await?;
+    crate::fanout::check_relays(state).await;
+    Ok(Json(dest))
 }
 
 async fn update_destination(
     State(state): State<SharedState>,
     Path(id): Path<String>,
     Json(input): Json<DestinationInput>,
-) -> Result<Json<Destination>, (StatusCode, String)> {
-    validate(&input)?;
-    let mut cfg = state.config.write().await;
-    let dest = cfg
-        .destinations
-        .iter_mut()
-        .find(|d| d.id == id)
-        .ok_or((StatusCode::NOT_FOUND, "destination not found".into()))?;
-    dest.name = input.name.trim().to_string();
-    dest.url = input.url.trim().to_string();
-    dest.key = input.key.trim().to_string();
-    let out = dest.clone();
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    Ok(Json(out))
-}
-
-async fn set_enabled(
-    state: &SharedState,
-    id: &str,
-    enabled: bool,
-) -> Result<Json<Destination>, (StatusCode, String)> {
-    let mut cfg = state.config.write().await;
-    let dest = cfg
-        .destinations
-        .iter_mut()
-        .find(|d| d.id == id)
-        .ok_or((StatusCode::NOT_FOUND, "destination not found".into()))?;
-    dest.enabled = enabled;
-    let out = dest.clone();
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    Ok(Json(out))
+) -> Result<Json<Destination>, ApiError> {
+    let input = input.checked()?;
+    edit_destination(&state, &id, |d| {
+        (d.name, d.url, d.key) = (input.name, input.url, input.key);
+        d.accept_any_certificate = input.accept_any_certificate;
+    })
+    .await
 }
 
 async fn enable_destination(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<Json<Destination>, (StatusCode, String)> {
-    set_enabled(&state, &id, true).await
+) -> Result<Json<Destination>, ApiError> {
+    edit_destination(&state, &id, |d| d.enabled = true).await
 }
 
 async fn disable_destination(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<Json<Destination>, (StatusCode, String)> {
-    set_enabled(&state, &id, false).await
+) -> Result<Json<Destination>, ApiError> {
+    edit_destination(&state, &id, |d| d.enabled = false).await
 }
 
 async fn delete_destination(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.config.write().await;
-    let before = cfg.destinations.len();
-    cfg.destinations.retain(|d| d.id != id);
-    if cfg.destinations.len() == before {
-        return Err((StatusCode::NOT_FOUND, "destination not found".into()));
-    }
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    drop(cfg);
-    // Kill its ffmpeg immediately; supervisor would do it on next tick anyway.
-    let mut fanout = state.fanout.lock().await;
-    if let Some(mut st) = fanout.remove(&id) {
-        if let Some(mut child) = st.child.take() {
-            let _ = child.start_kill();
-        }
-    }
+) -> Result<StatusCode, ApiError> {
+    state
+        .edit_config(|cfg| remove(&mut cfg.destinations, |d| d.id == id, "destination"))
+        .await?;
+    crate::fanout::check_relays(&state).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove and return the one item that matches.
+fn remove<T>(list: &mut Vec<T>, wanted: impl Fn(&T) -> bool, what: &str) -> Result<T, ApiError> {
+    let at = list
+        .iter()
+        .position(wanted)
+        .ok_or_else(|| not_found(what))?;
+    Ok(list.remove(at))
 }
 
 // ---------- sources ----------
 
 #[derive(Serialize)]
 struct SourcesReply {
-    /// URL to paste into OBS as "Server" (scheme/port follow TLS settings).
+    /// What to enter in OBS on this machine: "Server" and "Stream Key".
     obs_url: String,
-    obs_key_hint: String,
+    obs_key: &'static str,
     /// Whether RTMPS (rtmps:// :1936) is enabled.
     rtmps: bool,
-    /// Whether publishing requires a stream key (no wildcard paths).
-    strict: bool,
-    /// Whether a publisher is connected right now.
-    ingest_live: bool,
-    ingest_path: Option<String>,
+    /// From where a stream key can be used: "local", "network", "internet".
+    guest_reach: &'static str,
 }
 
 async fn sources(State(state): State<SharedState>) -> Json<SourcesReply> {
     let cfg = state.config.read().await;
-    let ingest = state
-        .mediamtx
-        .active_ingest(&state.http)
-        .await
-        .ok()
-        .flatten();
     Json(SourcesReply {
         obs_url: cfg.mediamtx.local_ingest_url(),
-        obs_key_hint: if cfg.mediamtx.strict {
-            "publishing requires a Stream key".into()
-        } else {
-            "anything, e.g. castbuddy".into()
-        },
+        obs_key: crate::config::INGEST_PATH,
         rtmps: cfg.mediamtx.tls_enabled(),
-        strict: cfg.mediamtx.strict,
-        ingest_live: ingest.is_some(),
-        ingest_path: ingest.as_ref().map(|p| p.name.clone()),
+        guest_reach: cfg.mediamtx.guest_reach(),
     })
 }
 
@@ -461,9 +512,12 @@ async fn vlc_command(
     Query(params): Query<VlcParams>,
 ) -> Json<serde_json::Value> {
     let cfg = state.config.read().await;
-    // Well-known path so the snippet keeps working under strict mode. VLC
-    // runs on this machine, so it always uses the local (cleartext) ingest.
-    let url = format!("{}/ingest", cfg.mediamtx.local_ingest_url());
+    // VLC runs on this machine, so it always uses the local ingest.
+    let url = format!(
+        "{}/{}",
+        cfg.mediamtx.local_ingest_url(),
+        crate::config::INGEST_PATH
+    );
     let file = params
         .file
         .unwrap_or_else(|| "C:\\path\\to\\video.mkv".into());
@@ -471,7 +525,9 @@ async fn vlc_command(
     let command = format!(
         "vlc \"{file}\" -A dummy --sout \"#transcode{{vcodec=h264,vb=4000,scale=Auto,acodec=mp4a,ab=128,channels=2,samplerate=44100}}:std{{access=rtmp,mux=flv,url={url}}}\""
     );
-    Json(serde_json::json!({ "command": command, "note": "VLC plays silently on your PC; the stream gets full-volume audio." }))
+    Json(
+        serde_json::json!({ "command": command, "note": "VLC plays silently on your PC; the stream gets full-volume audio." }),
+    )
 }
 
 // ---------- webrtc preview (WHEP proxy) ----------
@@ -480,57 +536,67 @@ async fn preview_whep(
     State(state): State<SharedState>,
     Path(rest): Path<String>,
     body: String,
-) -> Result<Response, (StatusCode, String)> {
-    // The path goes straight into an upstream URL: keep it to the charset
-    // MediaMTX path names use and never allow `..` segments.
-    if rest.is_empty()
-        || rest.contains("..")
-        || !rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-.~/".contains(c))
-    {
-        return Err((StatusCode::BAD_REQUEST, "invalid stream path".into()));
+) -> Result<Response, ApiError> {
+    // The path goes straight into an upstream URL.
+    if !crate::hls::is_stream_path(&rest) {
+        return Err(bad_request("invalid stream path"));
     }
-    let cfg = state.config.read().await;
-    let webrtc_base = cfg.mediamtx.webrtc_url.trim_end_matches('/').to_string();
-    let url = format!("{webrtc_base}/{rest}/whep");
-    drop(cfg);
-
-    let resp = state
+    let base = state.config.read().await.mediamtx.local_webrtc_url();
+    let request = state
         .http
-        .post(&url)
+        .post(format!("{base}/{rest}/whep"))
         .header(header::CONTENT_TYPE, "application/sdp")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("webrtc endpoint unreachable: {e}")))?;
-
-    let status =
-        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let answer = resp
-        .text()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("reading answer: {e}")))?;
-
+        .body(body);
+    let bad_gateway = |e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("WebRTC is not available: {e}"),
+        )
+    };
+    let resp = request.send().await.map_err(bad_gateway)?;
+    let status = resp.status();
+    let answer = resp.text().await.map_err(bad_gateway)?;
     Ok((status, [(header::CONTENT_TYPE, "application/sdp")], answer).into_response())
+}
+
+/// HLS for the dashboard preview, on the dashboard's own origin: MediaMTX
+/// needs no CORS exception (which would let any website read the stream), and
+/// it works in Docker, where MediaMTX's ports are not published.
+async fn preview_hls(
+    State(state): State<SharedState>,
+    Path(rest): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    let (path, file) = rest
+        .rsplit_once('/')
+        .filter(|(path, _)| crate::hls::is_stream_path(path))
+        .ok_or_else(|| bad_request("invalid stream path"))?;
+    let resp = crate::hls::fetch(&state, path, file, query.as_deref())
+        .await
+        .ok_or_else(|| not_found("stream"))?;
+    let content_type = crate::hls::content_type(&resp);
+    Ok(crate::hls::respond(
+        content_type,
+        axum::body::Body::from_stream(resp.bytes_stream()),
+    ))
 }
 
 // ---------- mediamtx management ----------
 
-async fn restart_mediamtx(
-    State(state): State<SharedState>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    if state.mode().await != crate::config::MediaMtxMode::Managed {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "mediamtx is managed externally (docker?); restart it there".into(),
+/// Restart MediaMTX, with whatever castbuddy.toml says by now.
+async fn restart_mediamtx(State(state): State<SharedState>) -> Result<StatusCode, ApiError> {
+    if state.config.read().await.mediamtx.mode != MediaMtxMode::Managed {
+        return Err(bad_request(
+            "MediaMTX runs on its own here (mode = \"external\"); restart it there",
         ));
     }
-    state.stop_mediamtx().await;
-    state
-        .start_mediamtx()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if state.reload_config().await?.mediamtx.mode != MediaMtxMode::Managed {
+        return Err((
+            StatusCode::CONFLICT,
+            "`mode` was changed; restart CastBuddy to apply that".into(),
+        ));
+    }
+    state.restart_mediamtx().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -556,15 +622,13 @@ struct PublishKeyReply {
     obs_key: String,
 }
 
-fn key_reply(cfg: &Config, k: &crate::config::PublishKey) -> PublishKeyReply {
+fn key_reply(cfg: &Config, k: &PublishKey) -> PublishKeyReply {
     // Stream keys are for guest publishers over the internet, so they use the
     // public hostname (public-url / public_host) and RTMPS when TLS is on.
     let base = cfg
         .mediamtx
         .public_rtmp_url(cfg.server.public_url_hostname().as_deref());
-    let (scheme, hostport) = base
-        .split_once("://")
-        .unwrap_or(("rtmp", "127.0.0.1:1935"));
+    let (scheme, hostport) = base.split_once("://").unwrap_or(("rtmp", "127.0.0.1:1935"));
     PublishKeyReply {
         id: k.id.clone(),
         name: k.name.clone(),
@@ -586,7 +650,12 @@ fn key_reply(cfg: &Config, k: &crate::config::PublishKey) -> PublishKeyReply {
 
 async fn list_publish_keys(State(state): State<SharedState>) -> Json<Vec<PublishKeyReply>> {
     let cfg = state.config.read().await;
-    Json(cfg.publish_keys.iter().map(|k| key_reply(&cfg, k)).collect())
+    Json(
+        cfg.publish_keys
+            .iter()
+            .map(|k| key_reply(&cfg, k))
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -594,113 +663,97 @@ struct PublishKeyInput {
     name: String,
 }
 
-/// Persist config, rewrite the managed config file and push the auth
-/// database to MediaMTX live (no restart; publishers stay connected).
-async fn apply_auth(state: &SharedState) -> Result<(), (StatusCode, String)> {
-    let cfg = state.config.read().await.clone();
-    if cfg.mediamtx.mode == crate::config::MediaMtxMode::Managed {
-        let yml = std::path::PathBuf::from(&cfg.mediamtx.config_path);
-        std::fs::write(&yml, crate::config::generated_mediamtx_config(&cfg)).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("writing {}: {e}", yml.display()),
-            )
-        })?;
+/// Pass changed keys on to MediaMTX, or say what a failure to do so means.
+async fn keys_changed(state: &SharedState, revoked: Option<&PublishKey>) -> Result<(), ApiError> {
+    match state.apply_keys(revoked.map(|k| k.path.as_str())).await {
+        Ok(()) => Ok(()),
+        // While it is not running nobody can be streaming, and it will start
+        // with the new keys.
+        Err(e) if revoked.is_none() || state.managed.trouble().is_some() => {
+            tracing::warn!("the stream keys take effect once MediaMTX is back: {e}");
+            Ok(())
+        }
+        Err(e) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("The key is revoked, but MediaMTX could not be told yet: {e}. If somebody is streaming with it, that goes on until MediaMTX answers again."),
+        )),
     }
-    let users = crate::config::auth_internal_users(&cfg);
-    if let Err(e) = state.mediamtx.patch_auth(&state.http, users).await {
-        // Not fatal: the rewritten file applies on the next mediamtx start.
-        tracing::warn!("live auth patch failed (applies after mediamtx restart): {e:#}");
-    }
-    Ok(())
 }
 
 async fn create_publish_key(
     State(state): State<SharedState>,
     Json(input): Json<PublishKeyInput>,
-) -> Result<(StatusCode, Json<PublishKeyReply>), (StatusCode, String)> {
+) -> Result<(StatusCode, Json<PublishKeyReply>), ApiError> {
     let name = input.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err((StatusCode::BAD_REQUEST, "name must be 1-64 characters".into()));
-    }
     validate_name(name)?;
-    let mut cfg = state.config.write().await;
-    let base = slugify(name);
-    let mut id = base.clone();
-    let mut n = 2;
-    while cfg.publish_keys.iter().any(|k| k.id == id) {
-        id = format!("{base}-{n}");
-        n += 1;
-    }
-    let key = crate::config::PublishKey {
-        id: id.clone(),
-        name: name.to_string(),
-        path: id.clone(),
-        key: crate::keys::secret(32),
-        created: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        enabled: true,
-    };
-    let reply = key_reply(&cfg, &key);
-    cfg.publish_keys.push(key);
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    drop(cfg);
-    apply_auth(&state).await?;
+    let reply = state
+        .edit_config(|cfg| {
+            let id = unique_id(name, |id| {
+                !crate::mtx_config::is_free_name(id)
+                    || cfg.publish_keys.iter().any(|k| k.id == id || k.path == id)
+            });
+            let key = PublishKey {
+                path: id.clone(),
+                id,
+                name: name.to_string(),
+                key: crate::keys::secret(32),
+                created: unix_now(),
+                enabled: true,
+            };
+            let reply = key_reply(cfg, &key);
+            cfg.publish_keys.push(key);
+            Ok(reply)
+        })
+        .await?;
+    keys_changed(&state, None).await?;
     Ok((StatusCode::CREATED, Json(reply)))
 }
 
 async fn delete_publish_key(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.config.write().await;
-    let before = cfg.publish_keys.len();
-    cfg.publish_keys.retain(|k| k.id != id);
-    if cfg.publish_keys.len() == before {
-        return Err((StatusCode::NOT_FOUND, "unknown key".into()));
-    }
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    drop(cfg);
-    apply_auth(&state).await?;
+) -> Result<StatusCode, ApiError> {
+    let key = state
+        .edit_config(|cfg| remove(&mut cfg.publish_keys, |k| k.id == id, "key"))
+        .await?;
+    keys_changed(&state, Some(&key)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_publish_key_enabled(
-    State(state): State<SharedState>,
-    Path(id): Path<String>,
+    state: &SharedState,
+    id: &str,
     enabled: bool,
-) -> Result<Json<PublishKeyReply>, (StatusCode, String)> {
-    let mut cfg = state.config.write().await;
-    let pos = cfg
-        .publish_keys
-        .iter()
-        .position(|k| k.id == id)
-        .ok_or((StatusCode::NOT_FOUND, "unknown key".to_string()))?;
-    cfg.publish_keys[pos].enabled = enabled;
-    let reply = key_reply(&cfg, &cfg.publish_keys[pos]);
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    drop(cfg);
-    apply_auth(&state).await?;
+) -> Result<Json<PublishKeyReply>, ApiError> {
+    let (key, reply) = state
+        .edit_config(|cfg| {
+            let key = cfg
+                .publish_keys
+                .iter_mut()
+                .find(|k| k.id == id)
+                .ok_or_else(|| not_found("key"))?;
+            key.enabled = enabled;
+            let key = key.clone();
+            let reply = key_reply(cfg, &key);
+            Ok((key, reply))
+        })
+        .await?;
+    keys_changed(state, (!enabled).then_some(&key)).await?;
     Ok(Json(reply))
 }
 
 async fn enable_publish_key(
-    state: State<SharedState>,
+    State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<Json<PublishKeyReply>, (StatusCode, String)> {
-    set_publish_key_enabled(state, Path(id), true).await
+) -> Result<Json<PublishKeyReply>, ApiError> {
+    set_publish_key_enabled(&state, &id, true).await
 }
 
 async fn disable_publish_key(
-    state: State<SharedState>,
+    State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<Json<PublishKeyReply>, (StatusCode, String)> {
-    set_publish_key_enabled(state, Path(id), false).await
+) -> Result<Json<PublishKeyReply>, ApiError> {
+    set_publish_key_enabled(&state, &id, false).await
 }
 
 // ---------- share links ----------
@@ -717,7 +770,7 @@ struct ShareReply {
     path: String,
 }
 
-fn share_reply(s: &crate::config::Share) -> ShareReply {
+fn share_reply(s: &Share) -> ShareReply {
     ShareReply {
         id: s.id.clone(),
         name: s.name.clone(),
@@ -749,115 +802,79 @@ struct ShareInput {
 async fn create_share(
     State(state): State<SharedState>,
     Json(input): Json<ShareInput>,
-) -> Result<(StatusCode, Json<ShareReply>), (StatusCode, String)> {
-    let name = input.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err((StatusCode::BAD_REQUEST, "name must be 1-64 characters".into()));
-    }
-    validate_name(name)?;
-    let kind = input.kind.trim();
-    if !matches!(kind, "live" | "file" | "folder") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "kind must be live, file or folder".into(),
+) -> Result<(StatusCode, Json<ShareReply>), ApiError> {
+    let name = input.name.trim().to_string();
+    validate_name(&name)?;
+    if input.expires != 0 && input.expires <= unix_now() {
+        return Err(bad_request(
+            "the expiry date must be in the future (0 = never)",
         ));
     }
-    let target = input.target.trim().trim_start_matches('/').to_string();
-    if input.expires != 0 && input.expires <= crate::config::unix_now() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "expires must be in the future (0 = never)".into(),
-        ));
-    }
-
-    let mut cfg = state.config.write().await;
-    match kind {
-        "live" => {
-            if !valid_live_target(&target) {
-                return Err((StatusCode::BAD_REQUEST, "invalid media path".into()));
-            }
-        }
+    let kind = input.kind.trim().to_string();
+    let target = input
+        .target
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    match kind.as_str() {
+        "live" if valid_live_target(&target) => {}
+        "live" => return Err(bad_request("this is not a valid stream name")),
         "file" | "folder" => {
-            let media = std::path::PathBuf::from(&cfg.server.media_dir);
-            let canon_root = tokio::fs::canonicalize(&media)
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("media_dir: {e}"),
-                    )
-                })?;
-            let joined = media.join(target.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let canon = tokio::fs::canonicalize(&joined).await.map_err(|_| {
+            let (root, private) = {
+                let cfg = state.config.read().await;
                 (
-                    StatusCode::BAD_REQUEST,
-                    "target does not exist under media_dir".to_string(),
+                    PathBuf::from(&cfg.server.media_dir),
+                    crate::share::private_files(&cfg, &state.config_path),
                 )
-            })?;
-            if !canon.starts_with(&canon_root) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "target escapes media_dir".into(),
-                ));
-            }
-            let want_dir = kind == "folder";
-            if canon.is_dir() != want_dir {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    if want_dir {
-                        "target is not a directory".into()
-                    } else {
-                        "target is not a file".into()
-                    },
-                ));
+            };
+            let wanted = target.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                crate::share::resolve(&root, &wanted, &private).map(|path| path.is_dir())
+            });
+            match found.await.map_err(internal)? {
+                Some(is_dir) if is_dir == (kind == "folder") => {}
+                Some(true) => return Err(bad_request("this is a folder, not a file")),
+                Some(false) => return Err(bad_request("this is a file, not a folder")),
+                None => {
+                    return Err(bad_request(
+                        "not found in the media folder (hidden files and CastBuddy's own files cannot be shared)",
+                    ))
+                }
             }
         }
-        _ => unreachable!(),
+        _ => return Err(bad_request("kind must be live, file or folder")),
     }
 
-    let share = crate::config::Share {
+    let share = Share {
         id: crate::keys::secret(16),
-        name: name.to_string(),
-        kind: kind.to_string(),
+        name,
+        kind,
         target,
-        created: crate::config::unix_now(),
+        created: unix_now(),
         expires: input.expires,
     };
     let reply = share_reply(&share);
-    cfg.shares.push(share);
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    state
+        .edit_config(|cfg| {
+            cfg.shares.push(share);
+            Ok(())
+        })
+        .await?;
     Ok((StatusCode::CREATED, Json(reply)))
 }
 
 async fn delete_share(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.config.write().await;
-    let before = cfg.shares.len();
-    cfg.shares.retain(|s| s.id != id);
-    if cfg.shares.len() == before {
-        return Err((StatusCode::NOT_FOUND, "unknown share".into()));
-    }
-    cfg.save(&state.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+) -> Result<StatusCode, ApiError> {
+    state
+        .edit_config(|cfg| remove(&mut cfg.shares, |s| s.id == id, "share link"))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- built-in player ----------
-
-/// Read the bits of config the player needs.
-async fn player_cfg(
-    state: &SharedState,
-) -> (String, String, String) {
-    let cfg = state.config.read().await;
-    (
-        cfg.mediamtx.rtmp_url.clone(),
-        cfg.server.ffmpeg.clone(),
-        cfg.server.mpv.clone(),
-    )
-}
 
 async fn player_status(State(state): State<SharedState>) -> Json<crate::player::PlayerStatus> {
     Json(state.player.status().await)
@@ -903,70 +920,55 @@ struct BrowseReply {
 async fn player_browse(
     State(state): State<SharedState>,
     Query(q): Query<BrowseQuery>,
-) -> Result<Json<BrowseReply>, (StatusCode, String)> {
-    let root = {
+) -> Result<Json<BrowseReply>, ApiError> {
+    let (media_dir, private) = {
         let cfg = state.config.read().await;
-        std::fs::canonicalize(&cfg.server.media_dir).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("media_dir {:?} not accessible: {e}", cfg.server.media_dir),
-            )
-        })?
+        (
+            cfg.server.media_dir.clone(),
+            crate::share::private_files(&cfg, &state.config_path),
+        )
     };
+    tokio::task::spawn_blocking(move || browse(&media_dir, &q.dir, &private))
+        .await
+        .map_err(internal)?
+        .map(Json)
+}
 
-    // Normalize the requested path; reject anything absolute or parent-escaping.
-    let normalized = q.dir.replace('\\', "/");
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in normalized.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                return Err((StatusCode::BAD_REQUEST, "path escapes media dir".into()));
-            }
-            c => parts.push(c),
-        }
+fn browse(media_dir: &str, dir: &str, private: &[PathBuf]) -> Result<BrowseReply, ApiError> {
+    let root = std::fs::canonicalize(media_dir).map_err(|e| {
+        bad_request(format!(
+            "the media folder {media_dir:?} cannot be opened: {e}"
+        ))
+    })?;
+    // Normalize the requested path; reject anything parent-escaping.
+    let normalized = dir.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|c| !matches!(*c, "" | "."))
+        .collect();
+    if parts.contains(&"..") {
+        return Err(bad_request("path escapes the media folder"));
     }
-    let cur = if parts.is_empty() {
-        root.clone()
-    } else {
-        let candidate = root.join(parts.join("/"));
-        let c = std::fs::canonicalize(&candidate)
-            .map_err(|_| (StatusCode::BAD_REQUEST, "directory not found".into()))?;
-        if !c.starts_with(&root) {
-            return Err((StatusCode::BAD_REQUEST, "path escapes media dir".into()));
-        }
-        c
-    };
-    if !cur.is_dir() {
-        return Err((StatusCode::BAD_REQUEST, "not a directory".into()));
+    let current =
+        std::fs::canonicalize(root.join(parts.join("/"))).map_err(|_| not_found("folder"))?;
+    if !current.starts_with(&root) {
+        return Err(bad_request("path escapes the media folder"));
     }
-
-    let read = std::fs::read_dir(&cur)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read_dir: {e}")))?;
-    let mut entries: Vec<BrowseEntry> = Vec::new();
-    for entry in read.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
-            entries.push(BrowseEntry { name, is_dir });
-        } else if is_media_file(&name) {
-            entries.push(BrowseEntry { name, is_dir: false });
-        }
-    }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-
-    Ok(Json(BrowseReply {
-        dir: parts.join("/"),
-        parent: if parts.is_empty() {
-            None
-        } else {
-            Some(parts[..parts.len() - 1].join("/"))
-        },
+    let dir = parts.join("/");
+    let entries = crate::share::list(&root, &dir, &current, private)
+        .map_err(|e| bad_request(format!("cannot open the folder: {e}")))?
+        .into_iter()
+        .filter(|e| e.is_dir || is_media_file(&e.name))
+        .map(|e| BrowseEntry {
+            name: e.name,
+            is_dir: e.is_dir,
+        })
+        .collect();
+    Ok(BrowseReply {
+        dir,
+        parent: parts.split_last().map(|(_, parent)| parent.join("/")),
         entries,
-    }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -996,59 +998,47 @@ fn confine_to_media(root: &std::path::Path, requested: &str) -> Option<PathBuf> 
     (canon.starts_with(&canon_root) && canon.is_file()).then_some(canon)
 }
 
+type PlayerReply = Result<Json<crate::player::PlayerStatus>, ApiError>;
+
+fn player_reply(result: Result<crate::player::PlayerStatus, String>) -> PlayerReply {
+    result.map(Json).map_err(bad_request)
+}
+
 async fn player_play(
     State(state): State<SharedState>,
     Json(req): Json<PlayRequest>,
-) -> Result<Json<crate::player::PlayerStatus>, (StatusCode, String)> {
+) -> PlayerReply {
+    let (media_dir, tools) = {
+        let cfg = state.config.read().await;
+        (cfg.server.media_dir.clone(), Tools::new(&cfg))
+    };
     // Playback is confined to media_dir: the file browser only produces
     // relative paths, and the API must not trust its callers - an absolute
     // path (or one escaping via `..`/symlink) could otherwise broadcast any
     // file readable by this user.
-    let root = {
-        let cfg = state.config.read().await;
-        std::fs::canonicalize(&cfg.server.media_dir).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("media_dir {:?} not accessible: {e}", cfg.server.media_dir),
-            )
-        })?
-    };
-    let file = confine_to_media(&root, &req.file)
-        .ok_or((
-            StatusCode::BAD_REQUEST,
-            "file not found under media_dir".to_string(),
-        ))?
-        .to_string_lossy()
-        .into_owned();
-    let (rtmp, ff, mpv) = player_cfg(&state).await;
-    state
-        .player
-        .play(&file, req.monitor, &rtmp, &ff, &mpv)
+    let found = tokio::task::spawn_blocking(move || {
+        confine_to_media(std::path::Path::new(&media_dir), &req.file)
+    });
+    let file = found
         .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(internal)?
+        .ok_or_else(|| not_found("file (it must be inside the media folder)"))?;
+    player_reply(
+        state
+            .player
+            .play(&file.to_string_lossy(), req.monitor, &tools)
+            .await,
+    )
 }
 
-async fn player_pause(
-    State(state): State<SharedState>,
-) -> Result<Json<crate::player::PlayerStatus>, (StatusCode, String)> {
-    state
-        .player
-        .set_paused(true)
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+async fn player_pause(State(state): State<SharedState>) -> PlayerReply {
+    let tools = Tools::new(&*state.config.read().await);
+    player_reply(state.player.set_paused(true, &tools).await)
 }
 
-async fn player_resume(
-    State(state): State<SharedState>,
-) -> Result<Json<crate::player::PlayerStatus>, (StatusCode, String)> {
-    state
-        .player
-        .set_paused(false)
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+async fn player_resume(State(state): State<SharedState>) -> PlayerReply {
+    let tools = Tools::new(&*state.config.read().await);
+    player_reply(state.player.set_paused(false, &tools).await)
 }
 
 #[derive(Deserialize)]
@@ -1059,24 +1049,12 @@ struct SeekRequest {
 async fn player_seek(
     State(state): State<SharedState>,
     Json(req): Json<SeekRequest>,
-) -> Result<Json<crate::player::PlayerStatus>, (StatusCode, String)> {
-    state
-        .player
-        .seek(req.position.max(0.0))
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+) -> PlayerReply {
+    player_reply(state.player.seek(req.position.max(0.0)).await)
 }
 
-async fn player_stop(
-    State(state): State<SharedState>,
-) -> Result<Json<crate::player::PlayerStatus>, (StatusCode, String)> {
-    state
-        .player
-        .stop()
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+async fn player_stop(State(state): State<SharedState>) -> PlayerReply {
+    player_reply(state.player.stop().await)
 }
 
 #[derive(Deserialize)]
@@ -1087,14 +1065,9 @@ struct MonitorRequest {
 async fn player_monitor(
     State(state): State<SharedState>,
     Json(req): Json<MonitorRequest>,
-) -> Result<Json<crate::player::PlayerStatus>, (StatusCode, String)> {
-    let (rtmp, ff, mpv) = player_cfg(&state).await;
-    state
-        .player
-        .set_monitor(req.monitor, &rtmp, &ff, &mpv)
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+) -> PlayerReply {
+    let tools = Tools::new(&*state.config.read().await);
+    player_reply(state.player.set_monitor(req.monitor, &tools).await)
 }
 
 #[cfg(test)]
@@ -1103,17 +1076,109 @@ mod tests {
 
     #[test]
     fn host_guard_accepts_loopback_only() {
-        assert!(host_allowed("127.0.0.1:8080", 8080));
-        assert!(host_allowed("localhost:8080", 8080));
-        assert!(host_allowed("[::1]:8080", 8080));
-        assert!(host_allowed(" 127.0.0.1:8080 ", 8080));
+        // Any port: `ssh -L 9000:127.0.0.1:8080` or Docker's "9090:8080".
+        for ok in [
+            "127.0.0.1:8080",
+            "localhost:9000",
+            "LOCALHOST",
+            "[::1]:8080",
+            " 127.0.0.1:8080 ",
+            "[::1]",
+        ] {
+            assert!(host_allowed(ok), "{ok}");
+        }
         // DNS rebinding: the browser keeps the attacker's hostname, which
         // resolves to 127.0.0.1 but must never be accepted.
-        assert!(!host_allowed("evil.example:8080", 8080));
-        assert!(!host_allowed("127.0.0.1.nip.io:8080", 8080));
-        // Right name, wrong port; and no Host header at all.
-        assert!(!host_allowed("127.0.0.1:9999", 8080));
-        assert!(!host_allowed("", 8080));
+        for bad in [
+            "evil.example:8080",
+            "127.0.0.1.nip.io:8080",
+            "",
+            ":8080",
+            "localhost.evil.example",
+            "192.168.1.5:8080",
+            "127.0.0.1:8080:x",
+        ] {
+            assert!(!host_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn other_websites_are_recognised() {
+        let check = |headers: &[(&'static str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
+                .collect();
+            from_another_site(&headers, "127.0.0.1:8080")
+        };
+        assert!(!check(&[]), "curl");
+        assert!(
+            !check(&[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "http://127.0.0.1:8080")
+            ]),
+            "the dashboard"
+        );
+        assert!(
+            !check(&[("sec-fetch-site", "none")]),
+            "typed into the address bar"
+        );
+        assert!(
+            !check(&[("origin", "http://127.0.0.1:8080")]),
+            "the dashboard in an old browser"
+        );
+        assert!(check(&[("sec-fetch-site", "cross-site")]));
+        assert!(
+            check(&[("sec-fetch-site", "same-site")]),
+            "another local port"
+        );
+        assert!(check(&[("origin", "https://evil.example")]));
+        assert!(check(&[("origin", "null")]), "sandboxed page");
+        assert!(check(&[("origin", "http://127.0.0.1:9999")]));
+    }
+
+    #[test]
+    fn new_keys_never_take_over_a_special_name() {
+        let taken = |id: &str| !crate::mtx_config::is_free_name(id) || id == "guest";
+        for (name, id) in [
+            ("Guest OBS", "guest-obs"),
+            ("guest", "guest-2"),
+            ("Any", "any-2"),
+            ("all", "all-2"),
+            ("Player", "player-2"),
+            ("INGEST", "ingest-2"),
+            ("castbuddy", "castbuddy-2"),
+            ("\u{1f3ae}", "stream"),
+        ] {
+            assert_eq!(unique_id(name, taken), id);
+        }
+    }
+
+    #[test]
+    fn destinations_are_checked() {
+        let input = |url: &str, key: &str| DestinationInput {
+            name: " YT ".into(),
+            url: url.into(),
+            key: key.into(),
+            accept_any_certificate: false,
+        };
+        let ok = input(" rtmp://a.rtmp.youtube.com/live2 ", " abcd ")
+            .checked()
+            .unwrap();
+        assert_eq!(
+            (ok.name.as_str(), ok.url.as_str(), ok.key.as_str()),
+            ("YT", "rtmp://a.rtmp.youtube.com/live2", "abcd")
+        );
+        for (url, key) in [
+            ("http://x/y", ""),
+            ("rtmp://", ""),
+            ("rtmp:///live", ""),
+            ("file:///etc/passwd", ""),
+            ("rtmp://host/app", "a b"),
+            ("rtmp://host/app", "a\nb"),
+        ] {
+            assert!(input(url, key).checked().is_err(), "{url} {key:?}");
+        }
     }
 
     #[test]
@@ -1160,5 +1225,31 @@ mod tests {
         let ok = confine_to_media(&root, &rel);
         let _ = std::fs::remove_file(&f);
         assert!(ok.is_some(), "a plain file inside the root must resolve");
+    }
+
+    #[test]
+    fn the_player_only_offers_what_it_can_play() {
+        let root = std::env::temp_dir().join(format!("castbuddy-browse-{}", std::process::id()));
+        for folder in ["films", "logs", ".hidden"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["b.mp4", "A.mkv", "notes.txt", ".secret.mp4", "films/c.mp4"] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        let show = |dir: &str| {
+            browse(root.to_str().unwrap(), dir, &[root.join("logs")]).map(|reply| {
+                let names: Vec<_> = reply.entries.into_iter().map(|e| e.name).collect();
+                (reply.dir, reply.parent, names.join(" "))
+            })
+        };
+        let (top, films) = (show("").unwrap(), show("/films/").unwrap());
+        let outside = show("films/../..").is_err() && show("nope").is_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(top, (String::new(), None, "films A.mkv b.mp4".into()));
+        assert_eq!(films, ("films".into(), Some(String::new()), "c.mp4".into()));
+        assert!(
+            outside,
+            "only folders inside the media folder can be opened"
+        );
     }
 }

@@ -1,171 +1,104 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, BrowseReply, PlayerStatus } from "./api";
+import { useRef, useState } from "react";
+import { api } from "./api";
+import FileBrowser from "./FileBrowser";
+import { useAction, usePoll } from "./hooks";
+import { ErrorText } from "./ui";
 
-function fmt(t: number): string {
-  if (!Number.isFinite(t) || t < 0) t = 0;
-  const m = Math.floor(t / 60);
-  const s = Math.floor(t % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
+/** Seeking restarts the encoder at a new place; wait until the slider rests. */
+const SEEK_DELAY_MS = 400;
+
+function clock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const two = (n: number) => String(n).padStart(2, "0");
+  const hours = Math.floor(s / 3600);
+  return `${hours ? `${hours}:` : ""}${hours ? two(Math.floor(s / 60) % 60) : Math.floor(s / 60)}:${two(s % 60)}`;
 }
 
-export default function Player() {
-  const [st, setSt] = useState<PlayerStatus | null>(null);
-  const [browse, setBrowse] = useState<BrowseReply | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [scrub, setScrub] = useState<number | null>(null);
-  const seekTimer = useRef<number | null>(null);
+export default function Player({ hasScreen }: { hasScreen: boolean }) {
+  const { data: status, error: loadError, refresh } = usePoll(api.playerStatus);
+  const { busy, error, run } = useAction(refresh);
+  const [wanted, setWanted] = useState<number | null>(null);
+  const seekTimer = useRef(0);
 
-  const refresh = useCallback(async () => {
-    try {
-      setSt(await api.playerStatus());
-      setErr(null);
-    } catch (e) {
-      setErr(String(e));
-    }
-  }, []);
-
-  const loadDir = useCallback(async (dir: string) => {
-    try {
-      setBrowse(await api.playerBrowse(dir));
-      setErr(null);
-    } catch (e) {
-      setErr(String(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    refresh();
-    loadDir("");
-    const t = setInterval(refresh, 2000);
-    return () => clearInterval(t);
-  }, [refresh, loadDir]);
-
-  const run = async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    try {
-      await fn();
-      await refresh();
-      setErr(null);
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
+  const seek = (position: number) => {
+    setWanted(position);
+    window.clearTimeout(seekTimer.current);
+    seekTimer.current = window.setTimeout(async () => {
+      await run(() => api.playerSeek(position));
+      setWanted(null);
+    }, SEEK_DELAY_MS);
   };
 
-  const doSeek = (pos: number) => {
-    setScrub(pos);
-    if (seekTimer.current !== null) window.clearTimeout(seekTimer.current);
-    seekTimer.current = window.setTimeout(() => {
-      seekTimer.current = null;
-      const p = scrub === null ? pos : pos;
-      run(() => api.playerSeek(p));
-      setScrub(null);
-    }, 400);
+  /** Stop, or another file: a seek that is still waiting was meant for the old one. */
+  const change = (fn: () => Promise<unknown>) => {
+    window.clearTimeout(seekTimer.current);
+    setWanted(null);
+    return run(fn);
   };
 
-  const active = st?.active ?? false;
-  const pos = scrub ?? st?.time_pos ?? 0;
-  const dur = st?.duration ?? null;
+  const monitor = status?.monitor ?? false;
+  const position = wanted ?? status?.time_pos ?? 0;
+  const duration = status?.duration ?? null;
 
   return (
-    <div className="card">
-      <div className="card-title">
-        <span>Player</span>
-        <span className={active ? "dot dot-live" : "dot"} />
+    <section className="card">
+      <div className="card-head">
+        <h2>Player</h2>
+        {status?.active && <span className="state-label">{status.paused ? "paused" : "on air"}</span>}
       </div>
+      <ErrorText>{error ?? loadError ?? status?.error}</ErrorText>
 
-      {err && <div className="error">{err}</div>}
-
-      {active ? (
+      {status?.active ? (
         <>
-          <div className="player-meta">
-            <span className="player-title" title={st?.title ?? ""}>
-              {st?.title ?? st?.source ?? "playing"}
-            </span>
-            <span className="muted">{st?.paused ? "PAUSED" : "PLAYING"}</span>
+          <div className="player-title" title={status.title ?? ""}>
+            {status.title ?? status.source}
           </div>
           <div className="player-seek">
-            <span className="mono player-time">{fmt(pos)}</span>
+            <span className="mono">{clock(position)}</span>
             <input
               type="range"
+              aria-label="Position"
               min={0}
-              max={dur && dur > 0 ? dur : Math.max(pos + 1, 1)}
-              step={0.5}
-              value={pos}
-              disabled={dur === null}
-              onChange={(e) => doSeek(parseFloat(e.target.value))}
+              max={duration ?? position + 1}
+              step={1}
+              value={position}
+              disabled={duration === null}
+              onChange={(e) => seek(Number(e.target.value))}
             />
-            <span className="mono player-time">
-              {dur !== null ? fmt(dur) : "--:--"}
-            </span>
+            <span className="mono">{duration === null ? "--:--" : clock(duration)}</span>
           </div>
-          <div className="player-transport">
+          <div className="actions">
             <button
+              type="button"
               className="btn btn-small btn-primary"
-              onClick={() => run(() => (st?.paused ? api.playerResume() : api.playerPause()))}
+              onClick={() => run(status.paused ? api.playerResume : api.playerPause)}
               disabled={busy}
             >
-              {st?.paused ? "Resume" : "Pause"}
+              {status.paused ? "Resume" : "Pause"}
             </button>
-            <button
-              className="btn btn-small btn-danger"
-              onClick={() => run(() => api.playerStop())}
-              disabled={busy}
-            >
+            <button type="button" className="btn btn-small btn-danger" onClick={() => change(api.playerStop)} disabled={busy}>
               Stop
             </button>
-            <button
-              className="btn btn-small"
-              onClick={() => run(() => api.playerMonitor(!st?.monitor))}
-              disabled={busy}
-            >
-              Monitoring: {st?.monitor ? "ON" : "OFF"}
-            </button>
           </div>
+          {status.paused && (
+            <p className="hint">After 10 seconds of pause the stream goes off the air. “Resume” brings it back.</p>
+          )}
         </>
       ) : (
-        <div className="muted">Idle — pick a file below to stream.</div>
+        <p className="hint">Pick a file and it goes live, as the stream “player”.</p>
       )}
-
-      <div className="player-browser">
-        <div className="player-path mono">{browse?.dir || "/"}</div>
-        <div className="player-entries">
-          {browse?.parent !== null && browse?.parent !== undefined && (
-            <button
-              className="btn btn-small"
-              onClick={() => loadDir(browse.parent ?? "")}
-            >
-              ..
-            </button>
-          )}
-          {(browse?.entries ?? []).map((e) => {
-            const next = browse?.dir ? `${browse.dir}/${e.name}` : e.name;
-            return e.is_dir ? (
-              <button
-                key={e.name}
-                className="btn btn-small"
-                onClick={() => loadDir(next)}
-              >
-                {e.name}/
-              </button>
-            ) : (
-              <button
-                key={e.name}
-                className="btn btn-small btn-primary"
-                disabled={busy}
-                onClick={() => run(() => api.playerPlay(next, st?.monitor ?? false))}
-              >
-                {e.name}
-              </button>
-            );
-          })}
-          {(browse?.entries.length ?? 0) === 0 && (
-            <span className="muted">empty folder</span>
-          )}
-        </div>
-      </div>
-    </div>
+      {hasScreen && (
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={monitor}
+            disabled={busy || !status}
+            onChange={() => run(() => api.playerMonitor(!monitor))}
+          />
+          Also play it on this computer
+        </label>
+      )}
+      <FileBrowser disabled={busy} onPick={(file) => change(() => api.playerPlay(file, monitor))} />
+    </section>
   );
 }

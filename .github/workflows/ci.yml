@@ -1,34 +1,78 @@
-# The same gates run locally before every push: Rust build + tests, and a
-# dashboard production build.
+# Runs for every push and pull request, and before every release: tests on
+# Linux and Windows, the dashboard, and the container from end to end.
 name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   rust:
     name: Rust (build + tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --check
+      # Fails on likely mistakes only; matters of style show up as warnings.
+      - run: cargo clippy --locked --all-targets
+      - run: cargo test --locked
+
+  windows:
+    name: Rust (Windows tests)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked
 
   web:
     name: Dashboard (build)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: web
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm run build
+      # The watch page has its own copy. After an update of hls.js, run in web/:
+      # cp node_modules/hls.js/dist/hls.min.js ../crates/castbuddy/assets/
+      - name: The watch page uses the same hls.js
+        run: cmp node_modules/hls.js/dist/hls.min.js ../crates/castbuddy/assets/hls.min.js
+
+  container:
+    name: Container (end to end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: docker compose -f deploy/docker-compose.yml build
+      # The container runs as uid 1000, this runner does not.
+      - run: sudo chown -R 1000:1000 deploy/data
+      - run: .github/smoke-test.sh

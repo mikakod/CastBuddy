@@ -4,22 +4,35 @@
 # Node
 node_modules/
 web/dist/
+# TypeScript incremental build cache
+*.tsbuildinfo
 
-# CastBuddy runtime state
+# CastBuddy runtime state - it holds stream keys and share links
 castbuddy.toml
 mediamtx.generated.yml
+*.tmp
 *.log
+logs/
+/deploy/data/*
+!/deploy/data/media/
+/deploy/data/media/*
+!/deploy/data/media/.gitkeep
 
-# bundled binaries
+# Certificates and other secrets
+*.key
+*.pem
+*.crt
+.env
+
+# Bundled binaries
 bin/
 
 # Editors
 .vscode/
 .idea/
 
+# Private notes
+AGENTS.md
+rules.md
+
 daemon.err
-
-logs/
-
-# TypeScript incremental build cache
-*.tsbuildinfo

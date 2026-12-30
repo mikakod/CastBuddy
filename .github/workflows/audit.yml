@@ -1,0 +1,32 @@
+# Compares the dependencies with the lists of known vulnerabilities: whenever
+# they change and once a week, because new ones are found all the time.
+# GitHub sends an email if this fails; "cargo update" or "npm audit fix"
+# usually solves it.
+name: Audit
+
+on:
+  push:
+    branches: ["**"]
+    paths: [Cargo.lock, web/package-lock.json, .github/workflows/audit.yml]
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+      # What reaches the browser; the build tools stay on your computer.
+      - run: npm audit --omit=dev
+        if: ${{ !cancelled() }}
+        working-directory: web

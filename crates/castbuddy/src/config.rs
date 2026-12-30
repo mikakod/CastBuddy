@@ -1,10 +1,17 @@
+use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::Context;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+/// The two paths this machine publishes to: OBS & co. and the built-in player.
+pub const INGEST_PATH: &str = "ingest";
+pub const PLAYER_PATH: &str = "player";
+/// Port of MediaMTX's encrypted RTMP listener.
+pub const RTMPS_PORT: u16 = 1936;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
@@ -22,7 +29,7 @@ pub struct Config {
     pub shares: Vec<Share>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Bind address for the dashboard/API. Keep on 127.0.0.1 unless you
     /// know what you're doing (no auth on the API yet).
@@ -55,6 +62,12 @@ pub struct ServerConfig {
     /// Scheme defaults to http:// when omitted.
     #[serde(default, rename = "public-url", alias = "public_url")]
     pub public_url: String,
+    /// Reverse proxies on *other* machines or in other containers whose
+    /// `X-Forwarded-For` header may be believed: addresses or networks like
+    /// "172.18.0.0/16". A proxy on this machine is always trusted. Without an
+    /// entry, all visitors behind such a proxy look like one single visitor.
+    #[serde(default, rename = "trusted-proxies", alias = "trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
     /// Whether `public_url` is used for generated links. Off = links derive
     /// from the dashboard's hostname and `public_port` (previous behavior).
     /// Accepts `true`/`false` and `yes`/`no`.
@@ -78,6 +91,13 @@ pub struct ServerConfig {
         deserialize_with = "deserialize_bool_ish"
     )]
     pub enable_logging: bool,
+    /// Delete log files in `logs/` after this many days; 0 keeps them.
+    #[serde(
+        default = "default_log_retention",
+        rename = "log-retention-days",
+        alias = "log_retention_days"
+    )]
+    pub log_retention_days: usize,
 }
 
 /// Booleans as `true`/`false` (TOML) or `yes`/`no`/`on`/`off` (strings) -
@@ -108,7 +128,7 @@ where
     d.deserialize_any(BoolIsh)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaMtxConfig {
     /// "external": CastBuddy talks to an already-running MediaMTX (e.g. Docker).
     /// "managed":  CastBuddy spawns the mediamtx binary itself with a generated config.
@@ -165,6 +185,12 @@ pub struct MediaMtxConfig {
     /// Hostname shown in generated publisher URLs. Empty = derive from rtmp_url.
     #[serde(default)]
     pub public_host: String,
+    /// Who may publish to `ingest`/`player` and watch without a key, besides
+    /// this machine: addresses or networks. Empty = the private LAN ranges -
+    /// or nobody while RTMPS is reachable from outside (`rtmps_bind`), because
+    /// routers and Docker can make strangers look like LAN devices.
+    #[serde(default)]
+    pub trusted_networks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -178,7 +204,7 @@ pub enum MediaMtxMode {
     Managed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Destination {
     #[serde(default)]
     pub id: String,
@@ -190,6 +216,10 @@ pub struct Destination {
     pub key: String,
     #[serde(default)]
     pub enabled: bool,
+    /// rtmps:// only: send even if the server cannot prove who it is. For
+    /// one's own server with a self-signed certificate.
+    #[serde(default)]
+    pub accept_any_certificate: bool,
 }
 
 impl Destination {
@@ -207,7 +237,7 @@ impl Destination {
 /// A credential letting an external publisher (OBS, ffmpeg, ...) push to a
 /// dedicated MediaMTX path from anywhere. `key` is 256 bits of CSPRNG
 /// entropy; MediaMTX only ever sees its SHA-256 hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PublishKey {
     /// Slug; doubles as the RTMP username (shows up in mediamtx logs).
     pub id: String,
@@ -224,6 +254,10 @@ pub struct PublishKey {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_log_retention() -> usize {
+    30
 }
 
 fn default_loopback() -> String {
@@ -248,7 +282,7 @@ pub fn unix_now() -> u64 {
 /// An unguessable share link: a live watch page or a file/folder download,
 /// served on the public listener. The `id` is the secret URL segment -
 /// treat a link like a password.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Share {
     /// 128 bits of CSPRNG entropy, Crockford base32 - the secret URL part.
     pub id: String,
@@ -294,58 +328,209 @@ impl MediaMtxConfig {
         }
     }
 
-    fn is_loopback(host: &str) -> bool {
-        matches!(host, "127.0.0.1" | "localhost" | "::1")
+    pub fn rtmp_port(&self) -> u16 {
+        host_port(&self.rtmp_url, 1935).1
     }
 
     /// True when RTMPS would listen on a non-loopback address - i.e. remote
     /// publishers are invited. Cleartext :1935 is then pinned to loopback so
     /// no unencrypted ingest can leave this machine.
     pub fn rtmps_public(&self) -> bool {
-        self.tls_enabled() && !Self::is_loopback(self.rtmps_bind())
+        self.tls_enabled() && !is_loopback(self.rtmps_bind())
     }
 
-    /// Cleartext ingest URL for software running on this machine (the
-    /// dashboard's own OBS/VLC hints). When RTMPS is exposed the cleartext
-    /// port is loopback-only, so that is the address that always works here.
-    pub fn local_ingest_url(&self) -> String {
+    /// Where cleartext RTMP listens in managed mode: on this machine only as
+    /// soon as others can come in through RTMPS.
+    pub fn plain_rtmp_bind(&self) -> &str {
         if self.rtmps_public() {
-            "rtmp://127.0.0.1:1935".into()
+            "127.0.0.1"
         } else {
-            self.rtmp_url.trim().trim_end_matches('/').to_string()
+            &self.rtmp_bind
+        }
+    }
+
+    /// Cleartext ingest URL for software running on this machine: the OBS/VLC
+    /// hints, the player and the relays.
+    pub fn local_ingest_url(&self) -> String {
+        self.local_url("rtmp", &self.rtmp_url, self.plain_rtmp_bind(), 1935)
+    }
+
+    pub fn local_hls_url(&self) -> String {
+        self.local_url(
+            web_scheme(&self.hls_bind),
+            &self.hls_url,
+            &self.hls_bind,
+            8888,
+        )
+    }
+
+    pub fn local_webrtc_url(&self) -> String {
+        let scheme = web_scheme(&self.webrtc_bind);
+        self.local_url(scheme, &self.webrtc_url, &self.webrtc_bind, 8889)
+    }
+
+    /// The URL under which this machine reaches one of MediaMTX's listeners.
+    /// In managed mode the bind address decides: a listener on 192.168.1.5
+    /// does not answer on 127.0.0.1.
+    fn local_url(&self, scheme: &str, url: &str, bind: &str, default_port: u16) -> String {
+        if self.mode == MediaMtxMode::External {
+            return url.trim().trim_end_matches('/').to_string();
+        }
+        let host = match bind.trim().trim_matches(['[', ']']) {
+            "0.0.0.0" | "::" => "127.0.0.1",
+            host => host,
+        };
+        let port = host_port(url, default_port).1;
+        format!("{scheme}://{}", join_host_port(host, port))
+    }
+
+    /// Certificate and key of MediaMTX's web ports (managed mode), see
+    /// `local_tls`.
+    pub fn web_tls_files(&self) -> [String; 2] {
+        [".crt", ".key"].map(|ending| format!("{}{ending}", self.config_path))
+    }
+
+    /// Addresses of this machine that MediaMTX is bound to. What CastBuddy
+    /// itself connects from is then one of them instead of 127.0.0.1.
+    pub fn own_addresses(&self) -> std::collections::BTreeSet<IpAddr> {
+        [self.plain_rtmp_bind(), &self.hls_bind, &self.webrtc_bind]
+            .iter()
+            .filter_map(|bind| bind.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            .collect()
+    }
+
+    /// The listener stream keys are meant for: RTMPS if there is one.
+    fn guest_bind(&self) -> &str {
+        if self.tls_enabled() {
+            self.rtmps_bind()
+        } else {
+            &self.rtmp_bind
+        }
+    }
+
+    /// From where a stream key can be used: "local", "network" or "internet";
+    /// "unknown" if somebody else configured MediaMTX.
+    pub fn guest_reach(&self) -> &'static str {
+        match (self.mode, is_loopback(self.guest_bind())) {
+            (MediaMtxMode::External, _) => "unknown",
+            (_, true) => "local",
+            (_, false) if self.tls_enabled() => "internet",
+            _ => "network",
         }
     }
 
     /// Base URL publishers should use (`rtmp[s]://host:port`), honoring TLS
     /// and the configured public hostname. `fallback_host` (e.g. the hostname
-    /// of `public-url`) is used when `public_host` is empty, before falling
-    /// back to the host embedded in `rtmp_url`.
+    /// of `public-url`) is used when `public_host` is empty, then this
+    /// machine's LAN address if the listener is open to the LAN, then the
+    /// host embedded in `rtmp_url`.
     pub fn public_rtmp_url(&self, fallback_host: Option<&str>) -> String {
-        let host = if self.public_host.trim().is_empty() {
-            fallback_host
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    self.rtmp_url
-                        .trim()
-                        .trim_start_matches("rtmp://")
-                        .trim_start_matches("rtmps://")
-                        .split('/')
-                        .next()
-                        .unwrap_or("127.0.0.1")
-                        .split(':')
-                        .next()
-                        .unwrap_or("127.0.0.1")
-                        .to_string()
-                })
-        } else {
-            self.public_host.trim().to_string()
+        let host = match (self.public_host.trim(), fallback_host) {
+            ("", Some(host)) => host.to_string(),
+            ("", None) if !is_loopback(self.guest_bind()) => reachable_host(self.guest_bind())
+                .unwrap_or_else(|| host_port(&self.rtmp_url, 1935).0),
+            ("", None) => host_port(&self.rtmp_url, 1935).0,
+            (host, _) => host.to_string(),
         };
         if self.tls_enabled() {
-            format!("rtmps://{host}:1936")
+            format!("rtmps://{}", join_host_port(&host, RTMPS_PORT))
         } else {
-            format!("rtmp://{host}:1935")
+            format!("rtmp://{}", join_host_port(&host, self.rtmp_port()))
         }
     }
+}
+
+fn slugify(name: &str) -> String {
+    let base: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if base.is_empty() {
+        "stream".into()
+    } else {
+        base
+    }
+}
+
+/// `name`, or `name-2`, `name-3`, ... - whichever nobody uses yet.
+pub fn unique_id(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = slugify(name);
+    std::iter::once(base.clone())
+        .chain((2..).map(|n| format!("{base}-{n}")))
+        .find(|id| !taken(id))
+        .expect("endless iterator")
+}
+
+/// Host and port of one of the MediaMTX URLs. Falls back to loopback and the
+/// protocol's usual port, so a half-written URL can never bind a listener to
+/// something the operator did not type.
+pub fn host_port(url: &str, default_port: u16) -> (String, u16) {
+    let parsed = url.trim().parse::<reqwest::Url>().ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .filter(|h| !h.is_empty());
+    (
+        host.unwrap_or("127.0.0.1").to_string(),
+        parsed
+            .as_ref()
+            .and_then(|u| u.port())
+            .unwrap_or(default_port),
+    )
+}
+
+/// `host:port`, with the brackets IPv6 addresses need.
+pub fn join_host_port(host: &str, port: u16) -> String {
+    match host.trim() {
+        // An empty host would mean "every interface" to MediaMTX.
+        "" => format!("127.0.0.1:{port}"),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]:{port}"),
+        h => format!("{h}:{port}"),
+    }
+}
+
+pub fn is_loopback(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// How to talk to one of MediaMTX's web ports in managed mode.
+fn web_scheme(bind: &str) -> &'static str {
+    if crate::local_tls::covers(bind) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+/// The name under which others reach a listener bound to `bind`.
+pub fn reachable_host(bind: &str) -> Option<String> {
+    let unspecified = bind
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified());
+    match unspecified {
+        true => crate::platform::lan_ip().map(|ip| ip.to_string()),
+        false if is_loopback(bind) => Some("127.0.0.1".into()),
+        false => Some(bind.trim().to_string()),
+    }
+}
+
+/// A network ("192.168.0.0/16") or a single address ("192.168.1.5").
+pub fn parse_network(s: &str) -> Option<IpNet> {
+    let s = s.trim();
+    s.parse::<IpNet>()
+        .ok()
+        .or_else(|| s.parse::<IpAddr>().ok().map(IpNet::from))
 }
 
 fn default_bind() -> String {
@@ -354,7 +539,7 @@ fn default_bind() -> String {
 fn default_port() -> u16 {
     8080
 }
-fn default_web_dist() -> String {
+pub fn default_web_dist() -> String {
     "web/dist".into()
 }
 fn default_ffmpeg() -> String {
@@ -397,8 +582,10 @@ impl Default for ServerConfig {
             public_bind: default_public_bind(),
             public_port: default_public_port(),
             public_url: String::new(),
+            trusted_proxies: Vec::new(),
             public_url_enabled: false,
             enable_logging: true,
+            log_retention_days: default_log_retention(),
         }
     }
 }
@@ -428,21 +615,34 @@ impl ServerConfig {
         }
     }
 
+    /// Base URL for share links: `public-url`, or the address this machine has
+    /// in the local network if the share server is open to it, or this machine
+    /// itself. None = unknown (inside a container); the browser's own idea of
+    /// the host is the best guess then.
+    pub fn share_base_url(&self) -> Option<String> {
+        self.public_base_url().or_else(|| {
+            let host = reachable_host(&self.public_bind)?;
+            Some(format!(
+                "http://{}",
+                join_host_port(&host, self.public_port)
+            ))
+        })
+    }
+
+    /// True if share links only work on this machine so far.
+    pub fn shares_local_only(&self) -> bool {
+        self.public_base_url().is_none() && is_loopback(&self.public_bind)
+    }
+
     /// Hostname inside `public_url` (scheme, port and path stripped), if
     /// configured. Used as the default host for generated publisher URLs so
     /// one `public-url` setting drives both share links and stream keys.
     pub fn public_url_hostname(&self) -> Option<String> {
-        let base = self.public_base_url()?;
-        let host = base
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("");
-        (!host.is_empty()).then(|| host.to_string())
+        self.public_base_url()?
+            .parse::<reqwest::Url>()
+            .ok()?
+            .host_str()
+            .map(str::to_string)
     }
 }
 
@@ -464,6 +664,7 @@ impl Default for MediaMtxConfig {
             hls_bind: default_loopback(),
             webrtc_bind: default_loopback(),
             public_host: String::new(),
+            trusted_networks: Vec::new(),
         }
     }
 }
@@ -472,7 +673,7 @@ impl Default for MediaMtxConfig {
 /// `public-url-enabled = yes` fails at the parser level. Rewrite bare
 /// yes/no/on/off values to quoted strings before parsing (the field's
 /// `deserialize_bool_ish` accepts them); leaves everything else untouched.
-fn expand_bare_bools(text: &str) -> String {
+pub fn expand_bare_bools(text: &str) -> String {
     const KEYS: [&str; 4] = [
         "public-url-enabled",
         "public_url_enabled",
@@ -515,197 +716,130 @@ fn expand_bare_bools(text: &str) -> String {
         .join("\n")
 }
 
+/// The file a first run starts with: every setting, its default and what it
+/// is for.
+const EXAMPLE: &str = include_str!("../../../castbuddy.example.toml");
+
 impl Config {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        let text = expand_bare_bools(&text);
-        let cfg: Config = toml::from_str(&text)
-            .with_context(|| format!("parsing config {}", path.display()))?;
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut cfg: Self = toml::from_str(&expand_bare_bools(text))?;
+        // Written by hand, an id can be missing or be there twice. It is what
+        // tells the relays apart, so two with the same one would fight.
+        let written: Vec<String> = cfg.destinations.iter().map(|d| d.id.clone()).collect();
+        let mut used = std::collections::HashSet::new();
+        for dest in &mut cfg.destinations {
+            if dest.id.trim().is_empty() || used.contains(&dest.id) {
+                dest.id = unique_id(&dest.name, |id| {
+                    used.contains(id) || written.iter().any(|w| w == id)
+                });
+            }
+            used.insert(dest.id.clone());
+        }
         Ok(cfg)
     }
 
-    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            return Self::load(path);
+    /// Load the config, or create a commented one with the defaults on first
+    /// run. Also returns the text on disk, which later tells hand edits apart
+    /// from our own writes.
+    pub fn load_or_create(path: &Path) -> anyhow::Result<(Self, String)> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let cfg = Self::parse(&text)
+                    .with_context(|| format!("{} is not valid", path.display()))?;
+                Ok((cfg, text))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::files::write_private(path, EXAMPLE)
+                    .with_context(|| format!("creating {}", path.display()))?;
+                Ok((Self::parse(EXAMPLE)?, EXAMPLE.to_string()))
+            }
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
-        let cfg = Config::default();
-        cfg.save(path)?;
-        tracing::info!("created default config at {}", path.display());
-        Ok(cfg)
     }
 
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let text = toml::to_string_pretty(self).context("serializing config")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+    /// Take over what the dashboard edits from another config.
+    pub fn take_lists(&mut self, from: &Self) {
+        self.destinations = from.destinations.clone();
+        self.publish_keys = from.publish_keys.clone();
+        self.shares = from.shares.clone();
     }
-}
 
-/// MediaMTX config used in managed mode.
-///
-/// Security model:
-/// - publish allowed from localhost + RFC1918 (your machines/LAN) or with a
-///   CastBuddy stream key (hashed at rest) from anywhere;
-/// - the public internet gets read-only playback;
-/// - `strict` removes the wildcard path so only `ingest`, `player` and key
-///   paths exist - unknown path names are refused;
-/// - TLS certs (when configured) enable RTMPS on :1936 in "optional" mode.
-///   When the RTMPS bind (`rtmps_bind`) is non-loopback, cleartext :1935 is
-///   pinned to 127.0.0.1 regardless of `rtmp_bind`: remote publishers are
-///   forced onto RTMPS, unencrypted ingests never leave the machine.
-pub fn generated_mediamtx_config(cfg: &Config) -> String {
-    let mt = &cfg.mediamtx;
-    let mut y = String::new();
-    y.push_str("# Generated by CastBuddy - do not edit while the daemon is running.\n");
-    y.push_str(&format!(
-        "logLevel: info\napi: yes\napiAddress: {}\n\n",
-        yaml_str(&api_address(&mt.api_url))
-    ));
-    // Everything CastBuddy doesn't use is explicitly off (MediaMTX enables
-    // RTSP and SRT by default, which would expose unauthenticated playback).
-    y.push_str("rtsp: no\nsrt: no\nplayback: no\nmetrics: no\npprof: no\n\n");
-    // Cleartext :1935 is pinned to loopback whenever RTMPS is exposed:
-    // remote publishers must use RTMPS, so unencrypted ingests never leave
-    // this machine (rtmp_bind cannot override that).
-    let plain_bind = if mt.rtmps_public() {
-        "127.0.0.1"
-    } else {
-        mt.rtmp_bind.as_str()
-    };
-    y.push_str(&format!(
-        "rtmp: yes\nrtmpAddress: {}:1935\nhls: yes\nhlsAddress: {}:8888\n\
-         hlsAllowOrigin: \"*\"\n\
-         webrtc: yes\nwebrtcAddress: {}:8889\nwebrtcLocalUDPAddress: {}:8189\n",
-        plain_bind, mt.hls_bind, mt.webrtc_bind, mt.webrtc_bind
-    ));
-    // hlsAllowOrigin="*": the dashboard (:8080) reads HLS cross-origin from
-    // :8888 - without it the browser preview's hls.js requests are blocked.
-    // NOTE: do not lower hlsSegmentCount below 7 - MediaMTX refuses to serve
-    // low-latency HLS with fewer ("Low-Latency HLS requires at least 7
-    // segments"). Latency comes from segment/part durations (1s/200ms), not
-    // from the segment count.
-    if mt.tls_enabled() {
-        y.push_str(&format!(
-            "rtmpEncryption: optional\nrtmpsAddress: {}:1936\nrtmpServerCert: {}\nrtmpServerKey: {}\n",
-            mt.rtmps_bind(),
-            yaml_str(&mt.tls_cert),
-            yaml_str(&mt.tls_key)
-        ));
-    }
-    y.push_str("\nauthInternalUsers:\n");
-    for entry in auth_internal_users(cfg) {
-        y.push_str(&auth_entry_yml(&entry));
-    }
-    y.push_str("\npaths:\n");
-    if mt.strict {
-        y.push_str("  ingest:\n    source: publisher\n  player:\n    source: publisher\n");
-        for k in cfg.publish_keys.iter().filter(|k| k.enabled) {
-            y.push_str(&format!("  {}:\n    source: publisher\n", yaml_str(&k.path)));
+    /// What it takes for the settings in `file` to replace these.
+    pub fn waiting_for(&self, file: &Self) -> Option<&'static str> {
+        let (new, old) = (&file.mediamtx, &self.mediamtx);
+        let by_us = new.mode == old.mode && new.mode == MediaMtxMode::Managed;
+        if file.server != self.server || (new != old && !by_us) {
+            Some("castbuddy.toml was edited: restart CastBuddy to apply the new settings")
+        } else if new != old {
+            Some("castbuddy.toml was edited: click \"Restart MediaMTX\" to apply the new settings")
+        } else {
+            None
         }
-    } else {
-        y.push_str("  all_others:\n    source: publisher\n");
     }
-    y
-}
 
-fn yaml_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
+    pub fn to_text(&self) -> anyhow::Result<String> {
+        toml::to_string_pretty(self).context("serializing config")
+    }
 
-/// `host:port` the generated config binds MediaMTX's control API on,
-/// derived from `api_url` - the address CastBuddy itself calls - so an
-/// override can never make the client and the generated config disagree.
-/// Falls back to the default 127.0.0.1:9997 on anything unparseable.
-fn api_address(api_url: &str) -> String {
-    let rest = api_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let hostport = rest.split('/').next().unwrap_or("");
-    if hostport.is_empty() {
-        return "127.0.0.1:9997".into();
-    }
-    if hostport.contains(':') {
-        // "host:port", or a bracketed IPv6 literal "[::1]:9997".
-        hostport.to_string()
-    } else {
-        format!("{hostport}:9997")
-    }
-}
-
-/// The internal-user database, shared by the generated config file and the
-/// live-reload API patch so the two can never drift.
-pub fn auth_internal_users(cfg: &Config) -> Vec<serde_json::Value> {
-    let local = serde_json::json!({
-        "user": "any",
-        "pass": null,
-        "ips": ["127.0.0.1", "::1", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"],
-        // Localhost/LAN may publish only to the well-known `ingest` and
-        // `player` paths without credentials. Stream-key paths require the
-        // key from ANYWHERE, including this machine. (MediaMTX permission
-        // paths are exact-match strings; multiple paths = multiple entries.)
-        "permissions": [
-            {"action": "publish", "path": "ingest"},
-            {"action": "publish", "path": "player"},
-            {"action": "read"},
-            {"action": "playback"},
-            {"action": "api"},
-        ],
-    });
-    let readonly = serde_json::json!({
-        "user": "any",
-        "pass": null,
-        "ips": [],
-        "permissions": [{"action": "read"}, {"action": "playback"}],
-    });
-    let mut users = vec![local, readonly];
-    for k in cfg.publish_keys.iter().filter(|k| k.enabled) {
-        users.push(serde_json::json!({
-            "user": k.id,
-            "pass": crate::keys::mediamtx_hash(&k.key),
-            "ips": [],
-            // v1.11: permission path is a plain (comma-separated) string,
-            // NOT an array - an array makes MediaMTX reject the whole config.
-            "permissions": [{"action": "publish", "path": k.path.clone()}],
-        }));
-    }
-    users
-}
-
-/// Render one authInternalUsers entry as YAML (MediaMTX schema).
-fn auth_entry_yml(e: &serde_json::Value) -> String {
-    let mut s = format!(
-        "  - user: {}\n",
-        yaml_str(e["user"].as_str().unwrap_or("any"))
-    );
-    match e["pass"].as_str() {
-        Some(p) => s.push_str(&format!("    pass: {}\n", yaml_str(p))),
-        None => s.push_str("    pass:\n"),
-    }
-    let ips: Vec<String> = e["ips"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str()).map(yaml_str).collect())
-        .unwrap_or_default();
-    s.push_str(&format!("    ips: [{}]\n", ips.join(", ")));
-    s.push_str("    permissions:\n");
-    if let Some(perms) = e["permissions"].as_array() {
-        for p in perms {
-            s.push_str(&format!(
-                "      - action: {}\n",
-                p["action"].as_str().unwrap_or("read")
-            ));
-            if let Some(path) = p["path"].as_str() {
-                if !path.is_empty() {
-                    s.push_str(&format!("        path: {}\n", yaml_str(path)));
-                }
+    /// Things in the file that will not do what the operator expects. None of
+    /// them is fatal; a value that makes no sense never widens access.
+    pub fn problems(&self, text: &str) -> Vec<String> {
+        let mut out = crate::config_text::unknown_settings(text);
+        for (name, list) in [
+            ("[server] trusted-proxies", &self.server.trusted_proxies),
+            (
+                "[mediamtx] trusted_networks",
+                &self.mediamtx.trusted_networks,
+            ),
+        ] {
+            for bad in list.iter().filter(|s| parse_network(s).is_none()) {
+                out.push(format!(
+                    "{name}: {bad:?} is not an address or network and is ignored"
+                ));
             }
         }
+        for (name, url, scheme) in [
+            ("api_url", &self.mediamtx.api_url, "http"),
+            ("hls_url", &self.mediamtx.hls_url, "http"),
+            ("webrtc_url", &self.mediamtx.webrtc_url, "http"),
+            ("rtmp_url", &self.mediamtx.rtmp_url, "rtmp"),
+        ] {
+            let ok = url.trim().parse::<reqwest::Url>().is_ok_and(|u| {
+                matches!(u.scheme().strip_prefix(scheme), Some("" | "s")) && u.host_str().is_some()
+            });
+            if !ok {
+                out.push(format!(
+                    "[mediamtx] {name}: {url:?} is not a {scheme}:// URL"
+                ));
+            }
+        }
+        let mt = &self.mediamtx;
+        if mt.tls_cert.trim().is_empty() != mt.tls_key.trim().is_empty() {
+            out.push("[mediamtx] RTMPS stays off: tls_cert and tls_key must both be set".into());
+        } else if !mt.tls_enabled() && !mt.rtmps_bind.trim().is_empty() {
+            out.push("[mediamtx] RTMPS stays off: rtmps_bind needs tls_cert and tls_key".into());
+        }
+        for key in self.publish_keys.iter().filter(|k| k.enabled) {
+            if let Some(why) = crate::mtx_config::key_problem(key) {
+                out.push(format!(
+                    "the stream key {:?} does not work: {why}",
+                    key.name
+                ));
+            }
+        }
+        for (i, key) in self.publish_keys.iter().enumerate() {
+            if self.publish_keys[..i].iter().any(|k| k.id == key.id) {
+                out.push(format!(
+                    "two stream keys have the id {:?}: give the second one another id",
+                    key.id
+                ));
+            }
+        }
+        if !self.server.public_url.trim().is_empty() && !self.server.public_url_enabled {
+            out.push("[server] public-url is set but public-url-enabled is not true".into());
+        }
+        out
     }
-    s
 }
 
 #[cfg(test)]
@@ -731,9 +865,10 @@ mod tests {
         let cfg: Config =
             toml::from_str(&expand_bare_bools("[server]\nenable-logging = no\n")).unwrap();
         assert!(!cfg.server.enable_logging);
-        let cfg: Config =
-            toml::from_str(&expand_bare_bools("[server]\nenable_logging = yes # comment\n"))
-                .unwrap();
+        let cfg: Config = toml::from_str(&expand_bare_bools(
+            "[server]\nenable_logging = yes # comment\n",
+        ))
+        .unwrap();
         assert!(cfg.server.enable_logging);
         // Unrelated keys are left strictly alone.
         let cfg: Config = toml::from_str(&expand_bare_bools("[server]\nport = 8081\n")).unwrap();
@@ -754,18 +889,245 @@ mod tests {
     }
 
     #[test]
-    fn api_address_follows_api_url() {
-        // The generated MediaMTX config binds the API where CastBuddy will
-        // actually call it - overriding api_url must stay consistent.
-        assert_eq!(api_address("http://127.0.0.1:9997"), "127.0.0.1:9997");
-        assert_eq!(api_address("https://127.0.0.1:9443/"), "127.0.0.1:9443");
-        assert_eq!(api_address("http://10.0.0.4"), "10.0.0.4:9997");
-        assert_eq!(api_address("http://[::1]:9998"), "[::1]:9998");
-        assert_eq!(api_address("nonsense"), "nonsense:9997");
-        assert_eq!(api_address(""), "127.0.0.1:9997");
+    fn urls_are_split_without_guessing_wider_binds() {
+        assert_eq!(
+            host_port("http://127.0.0.1:9997", 9997),
+            ("127.0.0.1".into(), 9997)
+        );
+        assert_eq!(
+            host_port("https://10.0.0.4/", 9997),
+            ("10.0.0.4".into(), 9997)
+        );
+        assert_eq!(
+            host_port("http://user:pw@[::1]:9998", 9997),
+            ("[::1]".into(), 9998)
+        );
+        assert_eq!(
+            host_port("rtmp://stream.lan:2935/x", 1935),
+            ("stream.lan".into(), 2935)
+        );
+        assert_eq!(host_port("", 1935), ("127.0.0.1".into(), 1935));
+        assert_eq!(host_port("nonsense", 1935), ("127.0.0.1".into(), 1935));
 
-        let cfg: Config = toml::from_str("[mediamtx]\napi_url = \"http://127.0.0.1:9443\"").unwrap();
-        let yml = generated_mediamtx_config(&cfg);
-        assert!(yml.contains("apiAddress: \"127.0.0.1:9443\""), "{yml}");
+        assert_eq!(join_host_port("0.0.0.0", 1935), "0.0.0.0:1935");
+        assert_eq!(join_host_port("::", 1935), "[::]:1935");
+        assert_eq!(join_host_port("[::1]", 1935), "[::1]:1935");
+        // MediaMTX reads ":1935" as "all interfaces" - never by accident.
+        assert_eq!(join_host_port(" ", 1935), "127.0.0.1:1935");
+
+        for host in ["127.0.0.1", "127.8.9.1", "localhost", "::1", "[::1]", ""] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.2", "example.com"] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn publisher_urls_follow_ports_and_tls() {
+        let mut mt = MediaMtxConfig {
+            rtmp_url: "rtmp://127.0.0.1:2935".into(),
+            ..Default::default()
+        };
+        assert_eq!(mt.public_rtmp_url(None), "rtmp://127.0.0.1:2935");
+        assert_eq!(
+            mt.public_rtmp_url(Some("example.com")),
+            "rtmp://example.com:2935"
+        );
+        mt.public_host = "stream.example.com".into();
+        (mt.tls_cert, mt.tls_key) = ("c.pem".into(), "k.pem".into());
+        assert_eq!(
+            mt.public_rtmp_url(Some("example.com")),
+            "rtmps://stream.example.com:1936"
+        );
+        // Exposed RTMPS pins the cleartext port to loopback.
+        mt.rtmp_bind = "192.168.1.2".into();
+        mt.rtmps_bind = "127.0.0.1".into();
+        assert_eq!(mt.local_ingest_url(), "rtmp://192.168.1.2:2935");
+        mt.rtmps_bind = "0.0.0.0".into();
+        assert_eq!(mt.local_ingest_url(), "rtmp://127.0.0.1:2935");
+    }
+
+    #[test]
+    fn this_machine_uses_the_address_mediamtx_listens_on() {
+        let mt = |toml: &str| {
+            Config::parse(&format!("[mediamtx]\n{toml}"))
+                .unwrap()
+                .mediamtx
+        };
+        for (bind, host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "127.0.0.1"),
+            ("", "127.0.0.1"),
+            ("::1", "[::1]"),
+            ("100.101.1.2", "100.101.1.2"),
+        ] {
+            // Opened to others, the web ports speak plain HTTP.
+            let web = match bind {
+                "0.0.0.0" | "::" | "100.101.1.2" => "http",
+                _ => "https",
+            };
+            let mt = mt(&format!(
+                "hls_url = \"http://127.0.0.1:18888/\"\nrtmp_bind = {bind:?}\nhls_bind = {bind:?}\nwebrtc_bind = {bind:?}"
+            ));
+            assert_eq!(mt.local_ingest_url(), format!("rtmp://{host}:1935"));
+            assert_eq!(mt.local_hls_url(), format!("{web}://{host}:18888"));
+            assert_eq!(mt.local_webrtc_url(), format!("{web}://{host}:8889"));
+            let own: Vec<String> = mt.own_addresses().iter().map(IpAddr::to_string).collect();
+            assert_eq!(
+                own.first().is_some_and(|ip| ip == bind),
+                bind.starts_with("100")
+            );
+        }
+        // Somebody else's MediaMTX is where the URL says.
+        let external = mt("mode = \"external\"\nhls_url = \"https://mtx:8888/\"");
+        assert_eq!(external.local_hls_url(), "https://mtx:8888");
+    }
+
+    #[test]
+    fn a_config_survives_the_round_trip() {
+        let text = "[server]\nport = 8081\ntrusted-proxies = [\"172.18.0.0/16\"]\n\
+                    log_retention_days = 7\n[mediamtx]\nstrict = true\n";
+        let cfg = Config::parse(text).unwrap();
+        assert!(cfg.problems(text).is_empty(), "{:?}", cfg.problems(text));
+        let saved = cfg.to_text().unwrap();
+        let again = Config::parse(&saved).unwrap();
+        assert!(
+            again.problems(&saved).is_empty(),
+            "{:?}",
+            again.problems(&saved)
+        );
+        assert_eq!(again.server.trusted_proxies, ["172.18.0.0/16"]);
+        assert_eq!(
+            (again.server.port, again.server.log_retention_days),
+            (8081, 7)
+        );
+        assert!(again.mediamtx.strict);
+    }
+
+    #[test]
+    fn keys_that_do_not_work_are_reported() {
+        let entry = |id: &str, name: &str, key: &str, more: &str| {
+            format!("[[publish_keys]]\nid = {id:?}\nname = {name:?}\npath = {id:?}\nkey = {key:?}\ncreated = 1\n{more}\n")
+        };
+        let text = entry("anna", "Anna", "SECRET1", "")
+            + &entry("anna", "Ben", "SECRET2", "")
+            + &entry("myscene", "Example", "REPLACE_ME_STREAM_KEY_0123", "")
+            + &entry("off", "Switched off", "", "enabled = false");
+        let problems = Config::parse(&text).unwrap().problems(&text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("\"Example\" does not work"));
+        assert!(problems[1].contains("two stream keys have the id \"anna\""));
+        assert!(!problems.concat().contains("SECRET"));
+    }
+
+    #[test]
+    fn destinations_can_be_told_apart() {
+        let entry = |id: &str, name: &str| {
+            format!("[[destinations]]\n{id}\nname = {name:?}\nurl = \"rtmp://a/b\"\n")
+        };
+        let text = entry("id = \"yt\"", "YouTube")
+            + &entry("id = \"yt\"", "YouTube")
+            + &entry("", "My Twitch!")
+            + &entry("id = \"\"", "")
+            + &entry("id = \"youtube\"", "third");
+        let cfg = Config::parse(&text).unwrap();
+        let ids: Vec<&str> = cfg.destinations.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["yt", "youtube-2", "my-twitch", "stream", "youtube"]);
+    }
+
+    #[test]
+    fn guests_get_an_address_that_matches_the_listener() {
+        let mt = |toml: &str| {
+            Config::parse(&format!("[mediamtx]\n{toml}"))
+                .unwrap()
+                .mediamtx
+        };
+        assert_eq!(mt("").guest_reach(), "local");
+        assert_eq!(mt("rtmp_bind = \"192.168.1.2\"").guest_reach(), "network");
+        assert_eq!(
+            mt("rtmp_bind = \"192.168.1.2\"").public_rtmp_url(None),
+            "rtmp://192.168.1.2:1935"
+        );
+        let tls = "tls_cert = \"c\"\ntls_key = \"k\"\n";
+        assert_eq!(
+            mt(&format!("{tls}rtmps_bind = \"0.0.0.0\"")).guest_reach(),
+            "internet"
+        );
+        // Keys are for RTMPS as soon as it is on, and that one is closed here.
+        assert_eq!(
+            mt(&format!(
+                "{tls}rtmps_bind = \"127.0.0.1\"\nrtmp_bind = \"0.0.0.0\""
+            ))
+            .guest_reach(),
+            "local"
+        );
+        assert_eq!(mt("mode = \"external\"").guest_reach(), "unknown");
+
+        let host = |url: &str| {
+            ServerConfig {
+                public_url: url.into(),
+                public_url_enabled: true,
+                ..Default::default()
+            }
+            .public_url_hostname()
+        };
+        assert_eq!(
+            host("https://stream.example.com:8443/x").as_deref(),
+            Some("stream.example.com")
+        );
+        assert_eq!(
+            host("stream.example.com").as_deref(),
+            Some("stream.example.com")
+        );
+        assert_eq!(
+            host("http://[2001:db8::1]:80").as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(host(""), None);
+    }
+
+    #[test]
+    fn mistakes_are_reported() {
+        let text = "[server]\nenable-loging = no\ntrusted_proxies = [\"caddy\"]\n\
+                    public-url = \"example.com\"\n[mediamtx]\nstict = true\n\
+                    api_url = \"127.0.0.1:9997\"\ntls_cert = \"c.pem\"\n[server2]\n";
+        // `enable-loging = no` is not even valid TOML; report the rest.
+        assert!(Config::parse(text).is_err());
+        let text = text.replace("loging = no", "loging = false");
+        let problems = Config::parse(&text).unwrap().problems(&text).join("\n");
+        for expected in [
+            "enable-loging",
+            "caddy",
+            "stict",
+            "server2",
+            "api_url",
+            "RTMPS stays off",
+            "public-url-enabled",
+        ] {
+            assert!(
+                problems.contains(expected),
+                "{expected} missing in:\n{problems}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_example_config_is_valid() {
+        let cfg = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(cfg.problems(EXAMPLE), Vec::<String>::new());
+        // Copying the example must not hand out access to anyone, and what it
+        // calls the defaults must be the defaults.
+        assert!(
+            cfg.publish_keys.is_empty() && cfg.shares.is_empty(),
+            "example ships live credentials"
+        );
+        assert_eq!(cfg.to_text().unwrap(), Config::default().to_text().unwrap());
+        let docker = include_str!("../../../deploy/castbuddy.docker.toml");
+        assert_eq!(
+            Config::parse(docker).unwrap().problems(docker),
+            Vec::<String>::new()
+        );
     }
 }
