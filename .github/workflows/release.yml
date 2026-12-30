@@ -63,7 +63,7 @@ jobs:
             [[ "$GITHUB_REF" == refs/heads/main ]] ||
               stop "Only main can be published. Choose it under 'Use workflow from'."
             # The same commit again is fine: the rest of a release that failed.
-            if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/v$version" -q .sha); then
+            if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/v$version" -q .sha); then
               [[ "$tagged" == "$GITHUB_SHA" ]] ||
                 stop "$version is out already. Raise the version in crates/castbuddy/Cargo.toml first."
             fi
@@ -226,7 +226,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.plan.outputs.version }}
         run: |
-          if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" -q .sha); then
+          if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" -q .sha); then
             [[ "$tagged" == "$GITHUB_SHA" ]] || { echo "::error::$TAG belongs to another commit."; exit 1; }
           else
             gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
