@@ -15,5 +15,8 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    // Most of it is hls.js. The page comes from this computer, so the size
+    // does not matter.
+    chunkSizeWarningLimit: 1000,
   },
 });
