@@ -71,7 +71,7 @@ CastBuddy is a single program with a dashboard in your browser. It starts and co
 ## Quick start
 
 > [!IMPORTANT]
-> Use a version **newer than 0.1.1**: 0.1.1 and older have security problems, and their live links do not play. As long as there is no newer [release](https://github.com/mikakod/CastBuddy/releases), [build it yourself](#build-it-yourself), with or without Docker. Coming from an old version? See [what has changed](#updating-from-011-or-older).
+> Use **0.2.0 or newer**: older versions have security problems, and their live links do not play. As long as 0.2.0 is not among the [releases](https://github.com/mikakod/CastBuddy/releases), [build it yourself](#build-it-yourself), with or without Docker. Coming from an old version? See [what has changed](#updating-from-011-or-older).
 
 ### 1. Get CastBuddy
 
@@ -282,7 +282,7 @@ docker compose -f CastBuddy/deploy/docker-compose.yml up -d --build
 
 Your videos go into `CastBuddy/deploy/data/media`, and the settings are in `CastBuddy/deploy/data/castbuddy.toml`. On Linux, if your user ID is not 1000, run `sudo chown -R 1000:1000 CastBuddy/deploy/data` once.
 
-**With a single command** and your videos in the folder `media`. It uses the latest release, so [wait for one](#quick-start) that is newer than 0.1.1:
+**With a single command** and your videos in the folder `media`. It uses the latest release, which has to be [0.2.0 or newer](#quick-start):
 
 ```bash
 docker run -d --name castbuddy --restart unless-stopped -p 127.0.0.1:8080:8080 -p 49989:49989 -v castbuddy-data:/data -v "$PWD/media:/media:ro" ghcr.io/mikakod/castbuddy:latest
