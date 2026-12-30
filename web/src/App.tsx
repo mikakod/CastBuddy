@@ -69,7 +69,7 @@ function Health({ status, onChanged }: { status: StatusReply; onChanged: () => v
           <button
             type="button"
             className="btn btn-small"
-            title="Applies changes to castbuddy.toml and renewed certificates"
+            title="Applies changes to castbuddy.toml"
             onClick={restart}
             disabled={busy}
           >

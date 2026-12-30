@@ -17,6 +17,9 @@ export default function Sources({ inContainer }: { inContainer: boolean }) {
         <>
           <CopyRow label="Server" value={sources.obs_url} />
           <CopyRow label="Stream key" value={sources.obs_key} />
+          <p className="hint">
+            Tip: a keyframe interval of 2 s (Settings → Output → Advanced) more than halves the delay for your viewers.
+          </p>
           {inContainer && sources.guest_reach === "local" && (
             <p className="hint">
               CastBuddy runs in a container that OBS cannot reach yet.{" "}
