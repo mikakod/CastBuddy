@@ -123,6 +123,10 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "libc",
  "rand 0.9.5",
  "reqwest",
  "serde",
@@ -131,10 +135,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "toml_edit",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1397,6 +1404,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

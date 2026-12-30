@@ -1,0 +1,7 @@
+html, body { margin: 0; height: 100%; background: #000; color: #e6e9ee; font-family: system-ui, sans-serif; }
+video { display: block; width: 100%; height: 100%; object-fit: contain; }
+#message { position: fixed; top: 42%; left: 0; right: 0; padding: 0 24px; text-align: center; color: #9aa4b2; font-size: 15px; pointer-events: none; }
+#name { position: fixed; top: 10px; left: 12px; font-size: 12px; opacity: .55; pointer-events: none; }
+#sound { position: fixed; top: 14px; right: 14px; padding: 10px 16px; border: 0; border-radius: 999px; background: #1f6feb; color: #fff; font: inherit; font-size: 14px; cursor: pointer; }
+#sound:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+[hidden] { display: none !important; }
