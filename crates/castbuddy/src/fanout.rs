@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::config::Destination;
@@ -314,11 +313,9 @@ fn spawn(
             if let Some(stdout) = child.stdout.take() {
                 let sent = sent.clone();
                 tokio::spawn(async move {
-                    // To the end, or ffmpeg would block on a full pipe.
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let Some(bytes) = bytes_sent(&line) else {
-                            continue;
+                    crate::platform::each_line(stdout, |line| {
+                        let Some(bytes) = bytes_sent(line) else {
+                            return;
                         };
                         let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
                         if bytes > sent.bytes {
@@ -327,19 +324,19 @@ fn spawn(
                                 at: Instant::now(),
                             };
                         }
-                    }
+                    })
+                    .await;
                 });
             }
             let said = Arc::new(Mutex::new(None));
             if let Some(stderr) = child.stderr.take() {
                 let (logs, secrets, said) = (st.logs.clone(), secrets(dest), said.clone());
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
                     // ffmpeg ends with "Input/output error" for nearly everything;
                     // what it said about the certificate before is the reason.
                     let mut untrusted = false;
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let line = redact(&line, &secrets);
+                    crate::platform::each_line(stderr, |line| {
+                        let line = redact(line, &secrets);
                         untrusted |= is_about_certificate(&line);
                         *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(if untrusted {
                             UNTRUSTED.into()
@@ -347,7 +344,8 @@ fn spawn(
                             line.clone()
                         });
                         logs.push(line);
-                    }
+                    })
+                    .await;
                 });
             }
             st.note(

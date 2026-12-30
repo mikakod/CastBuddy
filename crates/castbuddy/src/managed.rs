@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use crate::access::{Allowance, Bucket};
 use crate::config::{Config, MediaMtxMode};
 use crate::mtx_config::{self, ApiAuth, Version};
 use crate::state::{AppState, KeyChanges, SharedState};
@@ -17,6 +18,12 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// How long MediaMTX may take until its API answers.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Lines of MediaMTX that go into our log. It writes some for every connection
+/// a stranger makes, and filling the disk is not for strangers to decide.
+const LOG_LIMIT: Allowance = Allowance {
+    rate: 1.0,
+    burst: 1000.0,
+};
 
 pub struct Managed {
     inner: Mutex<Inner>,
@@ -261,6 +268,7 @@ pub async fn supervisor(state: SharedState) {
                     tracing::error!("MediaMTX stopped unexpectedly ({status}), restarting it");
                     inner.child = None;
                     inner.retry_at = Some(Instant::now() + inner.retry_after);
+                    inner.retry_after = (inner.retry_after * 2).min(MAX_RETRY);
                 }
                 Ok(None) => {
                     if inner.started.elapsed() > STABLE_AFTER {
@@ -321,22 +329,29 @@ async fn log_pipe(
     stream: impl tokio::io::AsyncRead + Unpin,
     last_error: Arc<StdMutex<Option<String>>>,
 ) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        match log_level(&line) {
-            Some(("ERR", text)) => {
-                tracing::error!(target: "mediamtx", "{line}");
-                // Messages about one connection start with its component;
-                // what brings the whole process down does not.
-                if !text.starts_with('[') {
-                    *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
-                }
-            }
+    let (mut left, mut skipped) = (Bucket::full(LOG_LIMIT), 0);
+    crate::platform::each_line(stream, |line| {
+        let level = log_level(line);
+        // Messages about one connection start with its component; what brings
+        // the whole process down does not.
+        if let Some(("ERR", text)) = level.filter(|(_, text)| !text.starts_with('[')) {
+            *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
+        }
+        if !left.take(LOG_LIMIT) {
+            skipped += 1;
+            return;
+        }
+        if skipped > 0 {
+            tracing::warn!(target: "mediamtx", "({skipped} lines left out, there are too many)");
+            skipped = 0;
+        }
+        match level {
+            Some(("ERR", _)) => tracing::error!(target: "mediamtx", "{line}"),
             Some(("WAR", _)) => tracing::warn!(target: "mediamtx", "{line}"),
             _ => tracing::info!(target: "mediamtx", "{line}"),
         }
-    }
+    })
+    .await;
 }
 
 /// `2026/12/30 02:17:33 ERR message` or `ERR: message` -> ("ERR", "message").

@@ -25,6 +25,31 @@ pub fn prepare_child(cmd: &mut tokio::process::Command) {
     let _ = cmd;
 }
 
+/// Longest line taken from a helper process in one piece.
+const MAX_LINE: u64 = 4096;
+
+/// Call `each` for every line a helper process writes, until it ends. Stopping
+/// before that would kill it: MediaMTX dies on its next line if nobody reads
+/// them. So nothing in a line is an error, although strangers have a say in it
+/// (the name of a stream can be any bytes): what is not text gets replaced.
+pub async fn each_line(output: impl tokio::io::AsyncRead + Unpin, mut each: impl FnMut(&str)) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut output = BufReader::new(output);
+    let mut line = Vec::new();
+    while matches!(
+        (&mut output)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut line)
+            .await,
+        Ok(1..)
+    ) {
+        let text = String::from_utf8_lossy(&line);
+        let printable = |c: char| if c.is_control() { '\u{fffd}' } else { c };
+        each(&text.trim_end().chars().map(printable).collect::<String>());
+        line.clear();
+    }
+}
+
 /// What to run for a program named in the config. A bare name is looked for
 /// next to this executable first and then on PATH, so unpacking everything
 /// into one folder works everywhere (on Windows it always did).
@@ -161,4 +186,29 @@ pub fn raise_open_file_limit() -> usize {
 #[cfg(not(unix))]
 pub fn raise_open_file_limit() -> usize {
     10_240 // sockets are plain handles on Windows; no such limit applies
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn helper_output_is_read_to_the_end_whatever_it_is() {
+        let mut lines = Vec::new();
+        let mut output = b"first\r\n\nnot \xff\xfe text\ntwo\x1b[2J\rparts\n".to_vec();
+        output.extend([b'x'; MAX_LINE as usize + 10]);
+        output.extend(b"\nlast");
+        each_line(output.as_slice(), |line| lines.push(line.to_string())).await;
+        assert_eq!(
+            lines[..4],
+            [
+                "first",
+                "",
+                "not \u{fffd}\u{fffd} text",
+                "two\u{fffd}[2J\u{fffd}parts"
+            ]
+        );
+        assert_eq!(lines[4].len(), MAX_LINE as usize);
+        assert_eq!(lines[5..], ["x".repeat(10).as_str(), "last"]);
+    }
 }

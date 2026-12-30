@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use tokio::sync::{watch, Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::access::{AccessLog, RateLimiter, TrustedProxies, SHARE_BURST, SHARE_RATE_PER_SEC};
+use crate::access::{AccessLog, RateLimiter, TrustedProxies, SHARE_LIMIT};
 use crate::config::Config;
 use crate::fanout::DestState;
 use crate::local_tls::LocalTls;
@@ -116,7 +116,7 @@ impl AppState {
             fanout: Mutex::new(HashMap::new()),
             player: Player::new(),
             access: AccessLog::default(),
-            rate: RateLimiter::new(SHARE_RATE_PER_SEC, SHARE_BURST),
+            rate: RateLimiter::new(SHARE_LIMIT),
             open_shares,
             viewers: Default::default(),
             shutdown: CancellationToken::new(),

@@ -725,13 +725,13 @@ async fn spawn_monitor(
 }
 
 async fn tag_log(tag: &'static str, stream: impl tokio::io::AsyncRead + Unpin, last: LastLine) {
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    crate::platform::each_line(stream, |line| {
         tracing::warn!(target: "player", "{tag}: {line}");
         if !line.trim().is_empty() {
             *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.trim().to_string());
         }
-    }
+    })
+    .await;
 }
 
 fn cannot_run(what: &str, binary: &str, e: &std::io::Error) -> String {

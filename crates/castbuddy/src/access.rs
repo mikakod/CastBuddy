@@ -19,8 +19,10 @@ use crate::config::parse_network;
 /// viewer needs about 20, and a whole household (or everybody, behind Docker
 /// Desktop) can share one address - so this is there to stop floods, not to
 /// be noticed by viewers.
-pub const SHARE_RATE_PER_SEC: f64 = 500.0;
-pub const SHARE_BURST: f64 = 1000.0;
+pub const SHARE_LIMIT: Allowance = Allowance {
+    rate: 500.0,
+    burst: 1000.0,
+};
 
 /// The visitor's address, resolved once per request (see `server`).
 #[derive(Clone, Copy, Debug)]
@@ -118,21 +120,54 @@ impl AccessLog {
     }
 }
 
+/// Lets `burst` events through at once and `rate` per second in the long run.
+#[derive(Clone, Copy)]
+pub struct Allowance {
+    pub rate: f64,
+    pub burst: f64,
+}
+
+/// How much of an `Allowance` is left.
+pub struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    pub fn full(of: Allowance) -> Self {
+        Self {
+            tokens: of.burst,
+            at: Instant::now(),
+        }
+    }
+
+    /// Take one token; false = there is none.
+    pub fn take(&mut self, of: Allowance) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.at).as_secs_f64() * of.rate;
+        self.tokens = (self.tokens + refill).min(of.burst);
+        self.at = now;
+        let ok = self.tokens >= 1.0;
+        if ok {
+            self.tokens -= 1.0;
+        }
+        ok
+    }
+}
+
 /// Token bucket per visitor.
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
-    rate: f64,
-    burst: f64,
+    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    limit: Allowance,
 }
 
 impl RateLimiter {
     const MAX_BUCKETS: usize = 50_000;
 
-    pub fn new(rate: f64, burst: f64) -> Self {
+    pub fn new(limit: Allowance) -> Self {
         Self {
             buckets: Mutex::new(HashMap::new()),
-            rate,
-            burst,
+            limit,
         }
     }
 
@@ -142,20 +177,15 @@ impl RateLimiter {
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= Self::MAX_BUCKETS {
             // A bucket that had time to fill up again says nothing anymore.
-            let full_after = Duration::from_secs_f64(self.burst / self.rate);
-            map.retain(|_, (_, at)| now.duration_since(*at) < full_after);
+            let full_after = Duration::from_secs_f64(self.limit.burst / self.limit.rate);
+            map.retain(|_, bucket| now.duration_since(bucket.at) < full_after);
             if map.len() >= Self::MAX_BUCKETS {
                 map.clear();
             }
         }
-        let (tokens, at) = map.entry(visitor(ip.0)).or_insert((self.burst, now));
-        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * self.rate).min(self.burst);
-        *at = now;
-        let ok = *tokens >= 1.0;
-        if ok {
-            *tokens -= 1.0;
-        }
-        ok
+        map.entry(visitor(ip.0))
+            .or_insert_with(|| Bucket::full(self.limit))
+            .take(self.limit)
     }
 }
 
@@ -222,7 +252,10 @@ mod tests {
 
     #[test]
     fn rate_limiter_bursts_then_throttles() {
-        let rl = RateLimiter::new(1.0, 3.0);
+        let rl = RateLimiter::new(Allowance {
+            rate: 1.0,
+            burst: 3.0,
+        });
         assert!((0..3).all(|_| rl.allow(ip("192.0.2.1"))));
         assert!(!rl.allow(ip("192.0.2.1")), "burst of 3 must be exhausted");
         assert!(rl.allow(ip("192.0.2.2")), "other addresses are unaffected");
@@ -249,7 +282,11 @@ mod tests {
 
     #[test]
     fn memory_stays_bounded_under_a_flood() {
-        let (log, rl) = (AccessLog::default(), RateLimiter::new(1.0, 60.0));
+        let log = AccessLog::default();
+        let rl = RateLimiter::new(Allowance {
+            rate: 1.0,
+            burst: 60.0,
+        });
         for i in 0..120_000u32 {
             let ip = ClientIp(IpAddr::V4(i.into()));
             log.first("deny", ip, "", Duration::from_secs(300));
