@@ -78,7 +78,6 @@ impl LogBuffer {
 struct Relay {
     child: Child,
     source: String,
-    target: Target,
     started: Instant,
     sent: Arc<Mutex<Sent>>,
     /// The last thing ffmpeg said: the reason, if it fails.
@@ -99,6 +98,8 @@ pub struct DestState {
     pub status: Status,
     pub last_error: Option<String>,
     pub logs: LogBuffer,
+    /// Where the last attempt went: what `last_error` is about.
+    target: Option<Target>,
     relay: Option<Relay>,
     retry_at: Option<Instant>,
     backoff: Duration,
@@ -110,6 +111,7 @@ impl Default for DestState {
             status: Status::Stopped,
             last_error: None,
             logs: LogBuffer::default(),
+            target: None,
             relay: None,
             retry_at: None,
             backoff: BASE_BACKOFF,
@@ -139,6 +141,7 @@ impl DestState {
     fn reset(&mut self, status: Status) {
         self.kill();
         self.status = status;
+        self.target = None;
         self.last_error = None;
         self.retry_at = None;
         self.backoff = BASE_BACKOFF;
@@ -236,9 +239,14 @@ pub async fn check_relays(state: &SharedState) {
             }
         };
 
+        // Edited: try at once, even if the last attempt has just failed.
         let target = (dest.target_url(), dest.accept_any_certificate);
+        if st.target.as_ref().is_some_and(|t| *t != target) {
+            st.note(&dest.name, "destination was edited, reconnecting");
+            st.reset(Status::Waiting);
+        }
         if let Some(relay) = &st.relay {
-            if relay.source == source && relay.target == target {
+            if relay.source == source {
                 let (started, silent) = {
                     let sent = relay.sent.lock().unwrap_or_else(|e| e.into_inner());
                     (sent.bytes > 0, sent.at.elapsed())
@@ -255,12 +263,7 @@ pub async fn check_relays(state: &SharedState) {
                 }
                 continue;
             }
-            let what = if relay.target == target {
-                format!("switching to `{source}`")
-            } else {
-                "destination was edited, reconnecting".to_string()
-            };
-            st.note(&dest.name, &what);
+            st.note(&dest.name, &format!("switching to `{source}`"));
             st.reset(Status::Waiting);
         }
         if st.retry_at.is_none_or(|t| Instant::now() >= t) {
@@ -269,9 +272,10 @@ pub async fn check_relays(state: &SharedState) {
                 dest,
                 &format!("{pull_from}/{source}"),
                 source,
-                target,
+                &target,
                 &ffmpeg,
             );
+            st.target = Some(target);
         }
     }
 }
@@ -281,7 +285,7 @@ fn spawn(
     dest: &Destination,
     input: &str,
     source: &str,
-    target: Target,
+    target: &Target,
     ffmpeg: &str,
 ) {
     let mut cmd = Command::new(crate::platform::program(ffmpeg));
@@ -297,7 +301,7 @@ fn spawn(
             "-flvflags",
             "no_duration_filesize",
         ])
-        .args(certificate_options(&target))
+        .args(certificate_options(target))
         .arg(&target.0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -356,7 +360,6 @@ fn spawn(
             st.relay = Some(Relay {
                 child,
                 source: source.into(),
-                target,
                 started: Instant::now(),
                 sent,
                 said,
