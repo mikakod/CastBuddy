@@ -317,7 +317,7 @@ If you also [let guests in](#guests-streaming-in), the container only takes encr
 
 ## Settings
 
-CastBuddy creates `castbuddy.toml` on its first start, in the folder you start it from, with every setting explained. Your comments stay when the dashboard saves something. Changes under `[server]` need a restart of CastBuddy, changes under `[mediamtx]` a click on **Restart MediaMTX**. The dashboard tells you about typos.
+CastBuddy creates `castbuddy.toml` on its first start, in the folder you start it from, with every setting explained. Your comments stay when the dashboard saves something. Changes under `[server]` need a restart of CastBuddy, changes under `[mediamtx]` a click on **Restart MediaMTX**. The dashboard tells you about typos and about changes that are still waiting for a restart.
 
 | `[server]` | Default | |
 | :--- | :--- | :--- |
@@ -411,7 +411,7 @@ Still stuck? [Open an issue](https://github.com/mikakod/CastBuddy/issues) with y
 
 ### Updating from 0.1.1 or older
 
-Replace the program, or get the new image. Your settings, keys and links stay. What is different:
+Replace the program, or get the new image. Your settings, keys and links stay. The dashboard is inside the program now, so you can delete an old `web` folder next to it. What is different:
 
 - **Watching without a link** is no longer possible from outside your home network.
 - **Port 1936 open?** Then devices in your home network need a stream key too, unless you list them under `trusted_networks`.
@@ -419,6 +419,7 @@ Replace the program, or get the new image. Your settings, keys and links stay. W
 - **MediaMTX's own ports** (`8888`, `8889`, `9997`) only talk to CastBuddy now. Watch through a share link and let scripts use the [CastBuddy API](#api). If you open `hls_bind` to your network, port 8888 works as before.
 - **Logs** are deleted after 30 days unless you change `log-retention-days`.
 - **Hidden files** are neither listed nor shared.
+- **The stream key “My scene”** from the old example file no longer works, because everybody could read it on GitHub. If you used it, delete it and create a new one.
 - **`mode = "external"`** needs a new `mediamtx.yml`: see [`deploy/mediamtx.yml`](deploy/mediamtx.yml).
 
 ---

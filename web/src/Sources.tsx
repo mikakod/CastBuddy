@@ -39,15 +39,17 @@ export default function Sources({ inContainer }: { inContainer: boolean }) {
           outside. Create a key for yourself under “Stream keys” and enter its two fields in OBS.
         </p>
       )}
-      <details>
-        <summary>VLC: stream a file without hearing it yourself</summary>
-        {vlc && (
-          <>
-            <CopyRow value={vlc.command} copyLabel="Copy command" />
-            <p className="hint">{vlc.note} Put in the path of your own file.</p>
-          </>
-        )}
-      </details>
+      {!encryptedOnly && (
+        <details>
+          <summary>VLC: stream a file without hearing it yourself</summary>
+          {vlc && (
+            <>
+              <CopyRow value={vlc.command} copyLabel="Copy command" />
+              <p className="hint">{vlc.note} Put in the path of your own file.</p>
+            </>
+          )}
+        </details>
+      )}
       <p className="hint">No extra software: pick a file in the player below.</p>
     </section>
   );

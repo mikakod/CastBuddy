@@ -827,6 +827,14 @@ impl Config {
                 ));
             }
         }
+        for (i, key) in self.publish_keys.iter().enumerate() {
+            if self.publish_keys[..i].iter().any(|k| k.id == key.id) {
+                out.push(format!(
+                    "two stream keys have the id {:?}: give the second one another id",
+                    key.id
+                ));
+            }
+        }
         if !self.server.public_url.trim().is_empty() && !self.server.public_url_enabled {
             out.push("[server] public-url is set but public-url-enabled is not true".into());
         }
@@ -996,6 +1004,22 @@ mod tests {
             (8081, 7)
         );
         assert!(again.mediamtx.strict);
+    }
+
+    #[test]
+    fn keys_that_do_not_work_are_reported() {
+        let entry = |id: &str, name: &str, key: &str, more: &str| {
+            format!("[[publish_keys]]\nid = {id:?}\nname = {name:?}\npath = {id:?}\nkey = {key:?}\ncreated = 1\n{more}\n")
+        };
+        let text = entry("anna", "Anna", "SECRET1", "")
+            + &entry("anna", "Ben", "SECRET2", "")
+            + &entry("myscene", "Example", "REPLACE_ME_STREAM_KEY_0123", "")
+            + &entry("off", "Switched off", "", "enabled = false");
+        let problems = Config::parse(&text).unwrap().problems(&text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("\"Example\" does not work"));
+        assert!(problems[1].contains("two stream keys have the id \"anna\""));
+        assert!(!problems.concat().contains("SECRET"));
     }
 
     #[test]

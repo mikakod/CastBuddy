@@ -25,8 +25,9 @@ pub fn merge(text: &str, config: &Config) -> anyhow::Result<String> {
         };
         edit_list(&file, list, &entries(&was), entries(&now), &mut edits);
     }
-    // From the end, so that the other positions stay right.
-    edits.sort_by_key(|(at, _)| at.start);
+    // From the end, so that the other positions stay right. Where one entry is
+    // added and the next one removed, removing comes first.
+    edits.sort_by_key(|(at, _)| (at.start, at.end));
     for (at, new) in edits.into_iter().rev() {
         merged.replace_range(at, &new);
     }
@@ -49,29 +50,33 @@ fn edit_list(
     file: &ImDocument<&str>,
     list: &str,
     was: &[Table],
-    mut now: Vec<Table>,
+    now: Vec<Table>,
     edits: &mut Vec<(Range<usize>, String)>,
 ) {
     if was == now {
         return;
     }
     let text = file.raw();
-    let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    // Some Windows editors put an invisible mark in front of the first line.
+    let first = text.len() - text.trim_start_matches('\u{feff}').len();
+    let line_start = |at: usize| text[..at].rfind('\n').map_or(first, |i| i + 1);
     let line_end = |at: usize| text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
     // New entries go behind the ones that are there, or to the end of the file.
     let mut end = text.len();
+    let mut now = now.into_iter().peekable();
     match file.get_key_value(list) {
         Some((_, Item::ArrayOfTables(entries))) => {
             for (entry, was) in entries.iter().zip(was) {
                 let Some(at) = entry.span() else { continue };
                 let lines = line_start(at.start)..line_end(at.end);
-                let Some(same) = now.iter().position(|e| e.get("id") == was.get("id")) else {
+                // The order never changes, so it is the next one or it is gone.
+                let Some(same) = now.next_if(|e| e.get("id") == was.get("id")) else {
                     let gap = text[lines.end..].starts_with('\n') as usize;
                     edits.push((lines.start..lines.end + gap, String::new()));
                     continue;
                 };
                 end = lines.end;
-                for (key, value) in &now.remove(same) {
+                for (key, value) in &same {
                     match entry.get(key) {
                         Some(old) if is_same(old, value) => {}
                         Some(old) => {
@@ -281,6 +286,20 @@ strict = true
             c.shares.clear();
         });
         assert_eq!(empty, kept);
+    }
+
+    #[test]
+    fn an_entry_can_take_the_place_of_another() {
+        let text = "\u{feff}[[shares]]\nid = \"A\"\nname = \"a\"\nkind = \"live\"\ntarget = \"x\"\ncreated = 1\n\
+                    [[destinations]]\nid = \"b\"\nname = \"b\"\nurl = \"rtmp://a/b\"\n# the end\n";
+        let saved = save(text, |c| {
+            c.shares.push(link("NEW"));
+            c.destinations.clear();
+        });
+        assert!(saved.starts_with(&text[..60]), "{saved}");
+        assert!(saved.ends_with("created = 1\n# the end\n"), "{saved}");
+        let saved = save(text, |c| c.shares.clear());
+        assert!(saved.starts_with("\u{feff}[[destinations]]"), "{saved}");
     }
 
     #[test]
