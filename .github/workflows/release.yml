@@ -2,13 +2,17 @@
 #
 #   workflow_dispatch (Actions tab -> Release -> Run workflow): DRY RUN -
 #   builds both binaries and both image architectures, pushes nothing,
-#   creates no release. Run this once before the first real tag to prove
-#   the arm64 runner label and the whole graph.
+#   creates no release. Run this before a tag to see that everything works.
 #
 #   pushing a `v*` tag: builds everything, publishes the multi-arch image
 #   to GHCR (ghcr.io/<owner>/castbuddy:<version> and :latest) and opens a
 #   DRAFT release with generated notes plus the binaries - review the notes
-#   and click Publish.
+#   and click Publish. The tag has to match the version in
+#   crates/castbuddy/Cargo.toml. Nothing is published unless all tests pass;
+#   a tag with a hyphen (v1.0.0-rc1) does not become :latest.
+#
+# On purpose, no build here uses a cache: what is released is built from the
+# sources of the tag and nothing else.
 #
 # The `ubuntu-24.04-arm` label is the free arm64 runner for public repos;
 # if it ever stops resolving, swap that matrix entry to `ubuntu-latest`
@@ -26,31 +30,49 @@ permissions:
 
 jobs:
   verify:
-    name: Verify (build + tests + dashboard)
+    name: Verify
+    uses: ./.github/workflows/ci.yml
+
+  # The binaries carry the dashboard inside, so it is built first.
+  dashboard:
+    name: Dashboard
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - run: cargo test --locked
+        with:
+          persist-credentials: false
+      - name: The tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" crates/castbuddy/Cargo.toml
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci && npm run build
         working-directory: web
-      - run: npm run build
-        working-directory: web
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dashboard
+          path: web/dist
+          if-no-files-found: error
 
   binary-linux:
     name: Binary (linux x86_64)
+    needs: [verify, dashboard]
     runs-on: ubuntu-latest
+    # An older Linux on purpose: what is built here also runs on newer ones
+    # (Debian 12, Ubuntu 22.04 and later), but not the other way round.
+    container: rust:1-bookworm
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: dashboard
+          path: web/dist
       - run: cargo build --release --locked -p castbuddy
       - run: strip target/release/castbuddy
       - uses: actions/upload-artifact@v7
@@ -61,11 +83,19 @@ jobs:
 
   binary-windows:
     name: Binary (windows x86_64)
+    needs: [verify, dashboard]
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: dashboard
+          path: web/dist
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: rustup default stable
       - run: cargo build --release --locked -p castbuddy
       - uses: actions/upload-artifact@v7
         with:
@@ -75,6 +105,7 @@ jobs:
 
   image:
     name: Image (${{ matrix.platform }})
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -84,14 +115,28 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: castbuddy:local
+      - name: Test this image from end to end
+        run: |
+          sudo chown -R 1000:1000 deploy/data
+          .github/smoke-test.sh
       - name: Lowercase image name (GHCR rejects uppercase)
-        run: echo "IMAGE=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - name: Log in to GHCR
         if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@v4
@@ -99,30 +144,21 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Configure build output
-        # Tag builds push digest-only (merged into one manifest later);
-        # dry runs keep the result in the build cache and push nothing.
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "OUTPUTS=type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" >> "$GITHUB_ENV"
-          else
-            echo "OUTPUTS=type=cacheonly" >> "$GITHUB_ENV"
-          fi
-      - name: Build
-        id: build
+      - name: Push (without a name, the next job merges both platforms)
+        id: push
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          outputs: ${{ env.OUTPUTS }}
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,scope=${{ matrix.platform }},mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Record digest
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          printf '%s@%s\n' "$IMAGE" "$digest" > "/tmp/digests/${digest#sha256:}"
+          echo "$IMAGE@$DIGEST" > "/tmp/digests/${DIGEST#sha256:}"
       - name: Upload digest
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v7
@@ -148,7 +184,7 @@ jobs:
           merge-multiple: true
       - uses: docker/setup-buildx-action@v4
       - name: Lowercase image name (GHCR rejects uppercase)
-        run: echo "IMAGE=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
@@ -158,20 +194,22 @@ jobs:
       - name: Tag and push the combined manifest
         run: |
           version="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create \
-            --tag "$IMAGE:$version" \
-            --tag "$IMAGE:latest" \
-            $(cat /tmp/digests/*)
+          tags=(--tag "$IMAGE:$version")
+          [[ "$version" == *-* ]] || tags+=(--tag "$IMAGE:latest")
+          mapfile -t images < <(cat /tmp/digests/*)
+          docker buildx imagetools create "${tags[@]}" "${images[@]}"
 
   release:
     name: Draft GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, binary-linux, binary-windows]
+    needs: [binary-linux, binary-windows, merge]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Download binaries
         uses: actions/download-artifact@v8
         with:
