@@ -29,6 +29,7 @@ use axum::{BoxError, Router};
 use bytes::Bytes;
 use futures_core::Stream;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
@@ -511,18 +512,12 @@ async fn deliver(
     };
     // Disk access can take a while (sleeping drives, network shares); keep it
     // off the threads that serve everybody else.
-    enum Found {
-        File(PathBuf),
-        Folder(Vec<Entry>),
-    }
-    let wanted = rel.clone();
+    let (wanted, own) = (rel.clone(), private.clone());
+    let base = root.clone();
     let found = tokio::task::spawn_blocking(move || {
-        let path = resolve(&root, &wanted, &private)?;
-        Some(if path.is_dir() {
-            Found::Folder(list(&root, &wanted, &path, &private)?)
-        } else {
-            Found::File(path)
-        })
+        let path = resolve(&base, &wanted, &own)?;
+        let is_dir = path.is_dir();
+        Some((path, is_dir))
     })
     .await;
 
@@ -532,16 +527,26 @@ async fn deliver(
             .first(kind, ip, &format!("{}/{rel}", share.id), FILE_COOLDOWN)
     };
     match found {
-        Ok(Some(Found::Folder(_))) if !rest.is_empty() && !rest.ends_with('/') => {
+        Ok(Some((_, true))) if !rest.is_empty() && !rest.ends_with('/') => {
             redirect(&format!("{}/", rest.rsplit('/').next().unwrap_or_default()))
         }
-        Ok(Some(Found::Folder(entries))) if share.kind == "folder" => {
+        Ok(Some((dir, true))) if share.kind == "folder" => {
             if first("listing") {
                 tracing::info!(target: "access", "share: ip={ip} browse {:?} {rel:?}", share.name);
             }
-            listing_page(share, rest, &entries)
+            // One at a time: a single visitor who keeps asking for a big folder
+            // must not use up the computer that is streaming.
+            static TURN: Semaphore = Semaphore::const_new(1);
+            let turn = TURN.acquire().await;
+            let (share, rest) = (share.clone(), rest.to_string());
+            let page = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let entries = list(&root, &rel, &dir, &private).ok()?;
+                Some(listing_page(&share, &rest, &entries))
+            });
+            page.await.ok().flatten().unwrap_or_else(not_found)
         }
-        Ok(Some(Found::File(path))) => {
+        Ok(Some((path, false))) => {
             // Players fetch one file in many pieces; one line is enough.
             if first("download") {
                 tracing::info!(target: "access", "share: ip={ip} download {:?} {rel:?}", share.name);
@@ -587,6 +592,25 @@ fn file_id(path: &Path) -> Option<String> {
         .map(|p| p.to_string_lossy().to_lowercase())
 }
 
+/// The same without asking the disk again, for something that is not a link
+/// and whose `path` starts with a resolved folder.
+#[cfg(unix)]
+fn known_id(_path: &Path, meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn known_id(path: &Path, _meta: &std::fs::Metadata) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// Backups and copies of the config are as secret as the original.
+fn is_config(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.starts_with("castbuddy") && name.contains(".toml")
+}
+
 /// Resolve `rel` under `root`. None = does not exist, leads outside `root`
 /// (also through a symlink), is hidden, or is one of the `private` files.
 pub fn resolve(root: &Path, rel: &str, private: &[PathBuf]) -> Option<PathBuf> {
@@ -606,13 +630,7 @@ pub fn resolve(root: &Path, rel: &str, private: &[PathBuf]) -> Option<PathBuf> {
     if !path.starts_with(&root) {
         return None;
     }
-    // Backups and copies of the config are as secret as the original.
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    if name.starts_with("castbuddy") && name.contains(".toml") {
+    if is_config(&path.file_name().unwrap_or_default().to_string_lossy()) {
         return None;
     }
     let private: Vec<_> = private.iter().filter_map(|p| file_id(p)).collect();
@@ -623,25 +641,37 @@ pub fn resolve(root: &Path, rel: &str, private: &[PathBuf]) -> Option<PathBuf> {
     (!is_private).then_some(path)
 }
 
-struct Entry {
-    name: String,
-    is_dir: bool,
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
     size: u64,
 }
 
-/// Folder content, limited to what `resolve` would hand out.
-fn list(root: &Path, rel: &str, dir: &Path, private: &[PathBuf]) -> Option<Vec<Entry>> {
-    let mut entries: Vec<Entry> = std::fs::read_dir(dir)
-        .ok()?
+/// Content of the folder `dir`, which is `rel` resolved: whatever `resolve`
+/// would hand out, folders first. Folders can have thousands of files, hence
+/// the short check for everything that is not a link.
+pub fn list(
+    root: &Path,
+    rel: &str,
+    dir: &Path,
+    private: &[PathBuf],
+) -> std::io::Result<Vec<Entry>> {
+    let own: Vec<_> = private.iter().filter_map(|p| file_id(p)).collect();
+    let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_str()?.to_string();
-            let path = resolve(
-                root,
-                format!("{rel}/{name}").trim_start_matches('/'),
-                private,
-            )?;
-            let meta = std::fs::metadata(path).ok()?;
+            let mut meta = entry.metadata().ok()?;
+            if meta.is_symlink() {
+                let inside = format!("{rel}/{name}");
+                let path = resolve(root, inside.trim_start_matches('/'), private)?;
+                meta = std::fs::metadata(path).ok()?;
+            } else if name.starts_with('.')
+                || is_config(&name)
+                || own.contains(&known_id(&entry.path(), &meta))
+            {
+                return None;
+            }
             Some(Entry {
                 name,
                 is_dir: meta.is_dir(),
@@ -650,7 +680,7 @@ fn list(root: &Path, rel: &str, dir: &Path, private: &[PathBuf]) -> Option<Vec<E
         })
         .collect();
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
-    Some(entries)
+    Ok(entries)
 }
 
 /// `rest` = where in the share we are; "" is its top.

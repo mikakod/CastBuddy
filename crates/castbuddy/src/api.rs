@@ -950,14 +950,20 @@ async fn player_browse(
     State(state): State<SharedState>,
     Query(q): Query<BrowseQuery>,
 ) -> Result<Json<BrowseReply>, ApiError> {
-    let media_dir = state.config.read().await.server.media_dir.clone();
-    tokio::task::spawn_blocking(move || browse(&media_dir, &q.dir))
+    let (media_dir, private) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.server.media_dir.clone(),
+            crate::share::private_files(&cfg, &state.config_path),
+        )
+    };
+    tokio::task::spawn_blocking(move || browse(&media_dir, &q.dir, &private))
         .await
         .map_err(internal)?
         .map(Json)
 }
 
-fn browse(media_dir: &str, dir: &str) -> Result<BrowseReply, ApiError> {
+fn browse(media_dir: &str, dir: &str, private: &[PathBuf]) -> Result<BrowseReply, ApiError> {
     let root = std::fs::canonicalize(media_dir).map_err(|e| {
         bad_request(format!(
             "the media folder {media_dir:?} cannot be opened: {e}"
@@ -977,21 +983,18 @@ fn browse(media_dir: &str, dir: &str) -> Result<BrowseReply, ApiError> {
     if !current.starts_with(&root) {
         return Err(bad_request("path escapes the media folder"));
     }
-    let entries = std::fs::read_dir(&current)
-        .map_err(|e| bad_request(format!("cannot open the folder: {e}")))?;
-    let mut entries: Vec<BrowseEntry> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // Follow links: a linked folder is a folder.
-            let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
-            (!name.starts_with('.') && (is_dir || is_media_file(&name)))
-                .then_some(BrowseEntry { name, is_dir })
+    let dir = parts.join("/");
+    let entries = crate::share::list(&root, &dir, &current, private)
+        .map_err(|e| bad_request(format!("cannot open the folder: {e}")))?
+        .into_iter()
+        .filter(|e| e.is_dir || is_media_file(&e.name))
+        .map(|e| BrowseEntry {
+            name: e.name,
+            is_dir: e.is_dir,
         })
         .collect();
-    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
     Ok(BrowseReply {
-        dir: parts.join("/"),
+        dir,
         parent: parts.split_last().map(|(_, parent)| parent.join("/")),
         entries,
     })
@@ -1251,5 +1254,31 @@ mod tests {
         let ok = confine_to_media(&root, &rel);
         let _ = std::fs::remove_file(&f);
         assert!(ok.is_some(), "a plain file inside the root must resolve");
+    }
+
+    #[test]
+    fn the_player_only_offers_what_it_can_play() {
+        let root = std::env::temp_dir().join(format!("castbuddy-browse-{}", std::process::id()));
+        for folder in ["films", "logs", ".hidden"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["b.mp4", "A.mkv", "notes.txt", ".secret.mp4", "films/c.mp4"] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        let show = |dir: &str| {
+            browse(root.to_str().unwrap(), dir, &[root.join("logs")]).map(|reply| {
+                let names: Vec<_> = reply.entries.into_iter().map(|e| e.name).collect();
+                (reply.dir, reply.parent, names.join(" "))
+            })
+        };
+        let (top, films) = (show("").unwrap(), show("/films/").unwrap());
+        let outside = show("films/../..").is_err() && show("nope").is_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(top, (String::new(), None, "films A.mkv b.mp4".into()));
+        assert_eq!(films, ("films".into(), Some(String::new()), "c.mp4".into()));
+        assert!(
+            outside,
+            "only folders inside the media folder can be opened"
+        );
     }
 }
