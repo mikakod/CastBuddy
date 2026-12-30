@@ -1186,6 +1186,7 @@ mod tests {
             name: " YT ".into(),
             url: url.into(),
             key: key.into(),
+            accept_any_certificate: false,
         };
         let ok = input(" rtmp://a.rtmp.youtube.com/live2 ", " abcd ")
             .checked()
