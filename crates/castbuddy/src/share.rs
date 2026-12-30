@@ -516,8 +516,9 @@ async fn deliver(
     let base = root.clone();
     let found = tokio::task::spawn_blocking(move || {
         let path = resolve(&base, &wanted, &own)?;
-        let is_dir = path.is_dir();
-        Some((path, is_dir))
+        let kind = std::fs::metadata(&path).ok()?;
+        // Nothing else: opening a named pipe would wait forever.
+        (kind.is_dir() || kind.is_file()).then_some((path, kind.is_dir()))
     })
     .await;
 
@@ -674,7 +675,7 @@ pub fn list(
             {
                 return None;
             }
-            Some(Entry {
+            (meta.is_dir() || meta.is_file()).then(|| Entry {
                 name,
                 is_dir: meta.is_dir(),
                 size: meta.len(),
