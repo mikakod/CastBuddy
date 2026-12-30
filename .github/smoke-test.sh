@@ -69,6 +69,11 @@ check "MediaMTX runs" mediamtx_runs
 curl -fsS http://127.0.0.1:8080/ | grep -q 'id="root"' || fail "the dashboard is served"
 echo "ok    the dashboard is served"
 
+# This kind of ffmpeg also checks that a certificate belongs to the server the
+# stream is sent to. Version 7 with OpenSSL does not.
+inside ffmpeg -hide_banner -buildconf | grep -q enable-gnutls || fail "ffmpeg uses GnuTLS"
+echo "ok    ffmpeg uses GnuTLS"
+
 output=(/media/clip.mp4)
 test_video || fail "ffmpeg works"
 output=(-f flv rtmp://127.0.0.1:1935/ingest)
